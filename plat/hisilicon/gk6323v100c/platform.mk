@@ -30,3 +30,18 @@ BL31_SOURCES += drivers/arm/pl011/aarch64/pl011_console.S \
                 $(GK6323)/gic.c \
                 $(GK6323)/platform.c \
                 $(GK6323)/psci.c
+
+BL31_SOURCES += $(GK6323)/pmoc.c
+PLAT_INCLUDES += -I$(BUILD_PLAT)
+
+# HISTB_PMOC_KEYS is a comma- or space-separated list of 1..8 full NEC
+# words. A custom list leaves GPIO5 untouched by default. To drive LEDs,
+# set HISTB_PMOC_LED_MODE=1, HISTB_PMOC_LED_BANK=5 (AON GPIO only)
+# and HISTB_PMOC_LED_{MASK,STANDBY,WAKE}
+# to the desired GPIO5 bytes. Mode 0 never accesses GPIO5. With no board
+# options the CM311-5 defaults apply. GNU make exports command-line
+# options to the assembler. Recheck them when reusing a build directory.
+$(BUILD_PLAT)/bl31/pmoc.o: $(BUILD_PLAT)/pmoc.inc
+$(BUILD_PLAT)/pmoc.inc: $(GK6323)/standby.asm $(GK6323)/assemble.py FORCE
+	$(q)mkdir -p $(@D)
+	$(q)$(PYTHON) $(GK6323)/assemble.py $< $@

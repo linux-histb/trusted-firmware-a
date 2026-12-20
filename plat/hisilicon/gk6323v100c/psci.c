@@ -96,6 +96,7 @@ static const plat_psci_ops_t gk6323_psci_ops = {
 	.pwr_domain_off = gk6323_cpu_off,
 	.pwr_domain_on_finish = gk6323_cpu_on_finish,
 	.validate_ns_entrypoint = gk6323_validate_ns_entry,
+	.system_off = gk6323_system_off,
 	.system_reset = gk6323_system_reset,
 };
 

@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* GK6323 cold-boot standby. No retained Linux or DDR resume context. */
+#include <stdint.h>
+
+#include <arch_helpers.h>
+#include <common/debug.h>
+#include <drivers/delay_timer.h>
+#include <lib/mmio.h>
+
+#include <platform_def.h>
+#include "gk6323_private.h"
+
+#define MCU_BASE		UL(0xf8400000)
+#define MCU_READY		(MCU_BASE + U(0x7000))
+#define MCU_COUNT		(MCU_BASE + U(0x7004))
+#define MCU_KEYS		(MCU_BASE + U(0x7008))
+#define MCU_START		(MCU_BASE + U(0xf000))
+#define MCU_ARMED		U(0xa5)
+#define SYS_GEN0		UL(0xf8000080)
+#define DDR_RESUME		U(0x66031013)
+
+/* Keep the MCU count check and the AP key table in one generated file. */
+#include "pmoc.inc"
+
+CASSERT(sizeof(standby_code) <= MCU_READY - MCU_BASE, pmoc_code_too_large);
+CASSERT(ARRAY_SIZE(power_keys) > 0U, pmoc_keys_empty);
+CASSERT(ARRAY_SIZE(power_keys) <= 8U, pmoc_table_size);
+
+static bool load_standby(void)
+{
+	/* Never replace an active controller or run an unverified image. */
+	if (mmio_read_32(MCU_START) != 0U) {
+		return false;
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(standby_code); ++i) {
+		mmio_write_32(MCU_BASE + 4U * i, standby_code[i]);
+	}
+	mmio_write_32(MCU_READY, 0U);
+	mmio_write_32(MCU_COUNT, ARRAY_SIZE(power_keys));
+	for (size_t i = 0; i < ARRAY_SIZE(power_keys); ++i) {
+		mmio_write_32(MCU_KEYS + 4U * i, power_keys[i]);
+	}
+	dsbsy();
+	for (size_t i = 0; i < ARRAY_SIZE(standby_code); ++i) {
+		if (mmio_read_32(MCU_BASE + 4U * i) != standby_code[i]) {
+			return false;
+		}
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(power_keys); ++i) {
+		if (mmio_read_32(MCU_KEYS + 4U * i) != power_keys[i]) {
+			return false;
+		}
+	}
+	return (mmio_read_32(MCU_COUNT) == ARRAY_SIZE(power_keys)) &&
+	       (mmio_read_32(MCU_READY) == 0U) &&
+	       (mmio_read_32(MCU_START) == 0U);
+}
+
+void __dead2 gk6323_system_off(void)
+{
+	write_daifset(DISABLE_ALL_EXCEPTIONS);
+	gk6323_gic_cpuif_disable();
+
+	/* Keep the bus and DRAM running. Stop a previous watchdog countdown,
+	 * leaving the clock available for the MCU's cold reset.
+	 */
+	mmio_clrsetbits_32(GK6323_WDT_GATE, BIT_32(4), BIT_32(0));
+	mdelay(1);
+	mmio_write_32(GK6323_WDT0 + 0xc00U, 0x1acce551U);
+	mmio_write_32(GK6323_WDT0 + 0x008U, 0U);
+	mmio_write_32(GK6323_WDT0 + 0x00cU, 1U);
+	mmio_write_32(GK6323_WDT0 + 0xc00U, 0U);
+	dsbsy();
+
+	if (load_standby()) {
+		if (mmio_read_32(SYS_GEN0) == DDR_RESUME) {
+			mmio_write_32(SYS_GEN0, 0U);
+		}
+		dsbsy();
+		mmio_write_32(MCU_START, 1U);
+		dsbsy();
+		for (unsigned int i = 0; i < 100U; ++i) {
+			if (mmio_read_32(MCU_READY) == MCU_ARMED) {
+				goto park;
+			}
+			mdelay(1);
+		}
+		ERROR("GK6323: IR not ready, MCU may still retry\n");
+	} else {
+		ERROR("GK6323: MCU busy or SRAM verification failed\n");
+	}
+park:
+	/* SYSTEM_OFF follows stop IPIs, not PSCI CPU_OFF on each peer. */
+	for (;;) {
+		dsbsy();
+		wfi();
+	}
+}
