@@ -27,6 +27,7 @@ BL31_SOURCES += drivers/arm/pl011/aarch64/pl011_console.S \
                 plat/common/plat_gicv3.c \
                 plat/common/plat_psci_common.c \
                 $(GK6323)/reset.S \
+                $(GK6323)/s3_sram.S \
                 $(GK6323)/gic.c \
                 $(GK6323)/platform.c \
                 $(GK6323)/psci.c

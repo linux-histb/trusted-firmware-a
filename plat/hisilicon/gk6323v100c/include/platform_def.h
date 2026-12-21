@@ -19,8 +19,8 @@
 #define PLAT_MAX_OFF_STATE		U(2)
 #define PLAT_PHY_ADDR_SPACE_SIZE	(ULL(1) << 32)
 #define PLAT_VIRT_ADDR_SPACE_SIZE	PLAT_PHY_ADDR_SPACE_SIZE
-#define MAX_XLAT_TABLES			U(6)
-#define MAX_MMAP_REGIONS		U(8)
+#define MAX_XLAT_TABLES			U(8)
+#define MAX_MMAP_REGIONS		U(10)
 
 /*
  * GK6323V100C memory map matching the Fastboot / A32-to-A64 BL31 handoff:
@@ -35,6 +35,10 @@
 #define GK6323_DDR_LIMIT		UL(0x80000000)
 #define GK6323_MMIO_BASE		UL(0xf0000000)
 #define GK6323_MMIO_SIZE		UL(0x0f000000)
+#define GK6323_SRAM_BASE		UL(0xffff0000)
+#define GK6323_SRAM_SIZE		UL(0x00010000)
+#define GK6323_S3_SRAM_ADDR		UL(0xffff9000)
+#define GK6323_S3_SRAM_STACK		UL(0xffffe000)
 
 /* GIC-600 distributor and per-core redistributors (128 KiB stride). */
 #define GK6323_GICD			UL(0xf1000000)
@@ -44,12 +48,20 @@
 #define GK6323_GICR_PWRR_ONGOING	BIT_32(3)
 
 /* Cortex-A55 cluster power status and per-core reset control registers. */
+#define GK6323_CPU_PMC_CTRL_BASE	UL(0xf5040000)
 #define GK6323_CPU_PWR_BASE		UL(0xf5040014)
 #define GK6323_CPU_PWR_STRIDE		UL(0x1c)
 #define GK6323_CPU_PWR_DOWN_STATE	U(3)
 #define GK6323_CPU_CTRL_BASE		UL(0xf5810000)
 
-/* CRG, watchdog, system control, UART0, and SMMU/AXI security slots. */
+/* Always-on sysctrl, 8051 PMOC SRAM, LPDS, CRG, WDT0, UART0, and SMMU slots. */
+#define GK6323_SYS_GEN0			UL(0xf8000080)
+#define GK6323_SYS_S3_HANDOFF		UL(0xf80000bc)
+#define GK6323_DDR_RESUME_MAGIC		U(0x66031013)
+#define GK6323_S3_HANDOFF_MAGIC		U(0x80510001)
+#define GK6323_MCU_BASE			UL(0xf8400000)
+#define GK6323_MCU_START		(GK6323_MCU_BASE + U(0xf000))
+#define GK6323_LPDS_BASE		(GK6323_MCU_BASE + U(0xec00))
 #define GK6323_CRG			UL(0xf8a22000)
 #define GK6323_WDT_GATE			(GK6323_CRG + U(0x178))
 #define GK6323_WDT0			UL(0xf8a2c000)
@@ -57,7 +69,11 @@
 #define GK6323_SEC_ATTR_NS_VAL		U(0x3eb6f7bc)
 #define GK6323_AARCH_MODE		UL(0xf8a80030)
 #define GK6323_RVBAR			UL(0xf8a80034)
+#define GK6323_NONSEC_FLAG		UL(0xf8a90174)
+#define GK6323_NONSEC_MAGIC		U(0x2a13c812)
 #define GK6323_UART0			UL(0xf8b00000)
+#define GK6323_UART0_CLK		U(75000000)
+#define GK6323_UART0_BAUD		U(115200)
 #define GK6323_SMMU_SEC_BASE		UL(0xf8ca0820)
 #define GK6323_SMMU_SEC_STRIDE		UL(0x40)
 #define GK6323_SMMU_SEC_COUNT		U(4)

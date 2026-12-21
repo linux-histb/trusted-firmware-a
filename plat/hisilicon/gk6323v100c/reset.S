@@ -24,6 +24,7 @@ func plat_reset_handler
 	msr	hcr_el2, x0
 	mov	x0, #(EL1PCTEN_BIT | EL1PCEN_BIT)
 	msr	cnthctl_el2, x0
+	msr	cntvoff_el2, xzr
 	msr	cntps_ctl_el1, xzr
 	msr	cntp_ctl_el0, xzr
 	msr	cntv_ctl_el0, xzr

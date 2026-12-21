@@ -117,6 +117,39 @@ static void gk6323_init_next_image(u_register_t arg0)
 	linux_ep.args.arg0 = dtb;
 }
 
+void gk6323_sec_init(void)
+{
+	/* Allow non-secure Linux access to media SMMU slots and peripherals. */
+	for (unsigned int i = 0U; i < GK6323_SMMU_SEC_COUNT; i++) {
+		uintptr_t reg = GK6323_SMMU_SEC_BASE +
+				(uintptr_t)i * GK6323_SMMU_SEC_STRIDE;
+
+		mmio_setbits_32(reg, GK6323_SMMU_SEC_NS_BITS);
+	}
+	mmio_write_32(GK6323_SEC_ATTR, 0U);
+	mmio_write_32(GK6323_SEC_ATTR, GK6323_SEC_ATTR_NS_VAL);
+	dsbsy();
+}
+
+void gk6323_console_reinit(void)
+{
+	/*
+	 * On S3 resume Fastboot is bypassed, so reprogram PL011 directly for
+	 * 115200 8N1 at the 75 MHz UART0 clock without re-linking console_t.
+	 * Divisor = 75000000 / (16 * 115200) = 40.6901 -> IBRD=40, FBRD=44.
+	 */
+	uint32_t div = (GK6323_UART0_CLK * 4U + (GK6323_UART0_BAUD / 2U)) /
+		       GK6323_UART0_BAUD;
+
+	mmio_write_32(GK6323_UART0 + U(0x30), 0U);
+	mmio_write_32(GK6323_UART0 + U(0x24), div >> 6);
+	mmio_write_32(GK6323_UART0 + U(0x28), div & U(0x3f));
+	mmio_write_32(GK6323_UART0 + U(0x2c), U(0x70));
+	mmio_write_32(GK6323_UART0 + U(0x44), U(0x7ff));
+	mmio_write_32(GK6323_UART0 + U(0x30), U(0x301));
+	dsbsy();
+}
+
 void bl31_early_platform_setup2(u_register_t arg0, u_register_t arg1,
 				u_register_t arg2, u_register_t arg3)
 {
@@ -135,23 +168,18 @@ void bl31_plat_arch_setup(void)
 			MT_CODE | MT_SECURE);
 	mmap_add_region(GK6323_MMIO_BASE, GK6323_MMIO_BASE, GK6323_MMIO_SIZE,
 			MT_DEVICE | MT_RW | MT_SECURE);
+	mmap_add_region(GK6323_SRAM_BASE, GK6323_SRAM_BASE, GK6323_SRAM_SIZE,
+			MT_MEMORY | MT_RW | MT_EXECUTE_NEVER | MT_SECURE);
 	init_xlat_tables();
 	enable_mmu_el3(0);
 
-	/* Allow non-secure Linux access to media SMMU slots and peripherals. */
-	for (unsigned int i = 0U; i < GK6323_SMMU_SEC_COUNT; i++) {
-		uintptr_t reg = GK6323_SMMU_SEC_BASE +
-				(uintptr_t)i * GK6323_SMMU_SEC_STRIDE;
-
-		mmio_setbits_32(reg, GK6323_SMMU_SEC_NS_BITS);
-	}
-	mmio_write_32(GK6323_SEC_ATTR, 0U);
-	mmio_write_32(GK6323_SEC_ATTR, GK6323_SEC_ATTR_NS_VAL);
-	dsbsy();
+	gk6323_sec_init();
 }
 
 void bl31_platform_setup(void)
 {
+	/* Halt any 8051 standby/recovery firmware left running across cold reset. */
+	gk6323_pmoc_resume();
 	generic_delay_timer_init();
 	gk6323_gic_driver_init();
 	gk6323_gic_init();
