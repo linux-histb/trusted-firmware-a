@@ -14,6 +14,7 @@ bool gk6323_pmoc_prepare_s3(void);
 bool gk6323_pmoc_prepare_off(void);
 void __dead2 gk6323_pmoc_cold_standby(void);
 void gk6323_pmoc_resume(void);
+void gk6323_pmoc_set_wfi_mask(uint32_t mask);
 void gk6323_pmoc_trace(uint32_t marker);
 void gk6323_gic_driver_init(void);
 void gk6323_gic_init(void);

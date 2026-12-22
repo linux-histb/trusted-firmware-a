@@ -12,6 +12,9 @@
 #define GK6323_GICR_CTLR_RWP		BIT_32(3)
 #define GK6323_GICR_CTLR_UWP		BIT_32(31)
 #define GK6323_GICR_SGI_BASE		U(0x10000)
+#define GK6323_GICR_PWRR_RDPD		BIT_32(0)
+#define GK6323_GICR_PWRR_RDAG		BIT_32(1)
+#define GK6323_GICR_PWRR_RDGPO		BIT_32(3)
 
 struct gk6323_rdist_ctx {
 	uint64_t propbaser;
@@ -185,16 +188,28 @@ void gk6323_gic_system_off(void)
 {
 	/*
 	 * Disable distributor forwarding and clear all per-CPU SGI/PPI enables
-	 * and pending bits so parked secondary cores cannot be woken out of
-	 * WFI by a stale interrupt during core-domain power-down.
+	 * and pending bits on powered-on redistributors so parked peer cores
+	 * cannot be woken out of WFI by a stale interrupt during core-domain
+	 * power-down. Skip redistributors already powered down in GICR_PWRR.
 	 */
 	mmio_write_32(GK6323_GICD + GICD_CTLR, 0U);
 	for (unsigned int core = 0U; core < PLATFORM_CORE_COUNT; core++) {
-		uintptr_t sgi = gk6323_rdistif_base_addrs[core] +
-				GK6323_GICR_SGI_BASE;
+		uintptr_t base = gk6323_rdistif_base_addrs[core];
+		uintptr_t sgi;
+		uint32_t pwrr;
 
+		if (base == 0U) {
+			continue;
+		}
+		pwrr = mmio_read_32(base + GK6323_GICR_PWRR_OFF);
+		if ((pwrr & (GK6323_GICR_PWRR_RDPD | GK6323_GICR_PWRR_RDAG |
+			     GK6323_GICR_PWRR_RDGPO)) != 0U) {
+			continue;
+		}
+		sgi = base + GK6323_GICR_SGI_BASE;
 		mmio_write_32(sgi + U(0x0180), U(0xffffffff));
 		mmio_write_32(sgi + U(0x0280), U(0xffffffff));
+		gk6323_gicr_wait_rwp(base);
 	}
 	dsbsy();
 }

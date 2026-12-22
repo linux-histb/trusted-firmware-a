@@ -8,7 +8,11 @@
 ;   0x7000 ready (0xa5 when armed)
 ;   0x7001 mode  (0 = legacy cold standby, 1 = S3 suspend-to-RAM, 2 = deep power-off)
 ;   0x7002 wake_sec (0 = IR-only, 1..255 = optional Timer0 wake seconds)
-;   0x7003 breadcrumb (S3 stage marker; 0xee = resume watchdog cold recovery)
+;   0x7003 breadcrumb (S3 stage marker; 0xe1 = WFI timeout, 0xe2 = power-off
+;          timeout, 0xee = resume watchdog cold recovery)
+; XDATA 0x7fec..0x7fef (AP 0xf8407fec):
+;   little-endian diagnostic word (0x8051e001 = WFI timeout, matching stock
+;   g_c51_code 0x4ad7..0x4aeb; 0x8051e002 = SC_POWER_STAT power-off timeout)
 ;
 ; s3stage values:
 ;   0 = cold standby
@@ -41,6 +45,7 @@ wfihi   equ 0x29
 wdlo    equ 0x2a
 wdmid   equ 0x2b
 wdhi    equ 0x2c
+wfimsk  equ 0x2d
 
         mov matched, #0
         mov s3stage, #0
@@ -336,17 +341,26 @@ s3_wait_handoff:
         mov write1, a
         lcall write
 
+        mov dptr, #0x7048
+        movx a, @dptr
+        anl a, #0xf0
+        jnz s3_wfi_mask_ok
+        mov a, #0xf0
+s3_wfi_mask_ok:
+        mov wfimsk, a
         mov wfilo, #0
         mov wfihi, #0
 s3_wait_wfi:
         address 0xf50400d8
         lcall read
         mov a, read0
-        anl a, #0xf0
-        xrl a, #0xf0
-        jz s3_pwrdown_aon
+        anl a, wfimsk
+        cjne a, wfimsk, s3_wfi_retry
+        sjmp s3_pwrdown_aon
+s3_wfi_retry:
         djnz wfilo, s3_wait_wfi
         djnz wfihi, s3_wait_wfi
+        ljmp s3_wfi_timeout
 
 s3_pwrdown_aon:
         ; Always-on domain only from here: switch SC_CTRL and power off core.
@@ -380,6 +394,7 @@ s3_wait_off:
         jz s3_off_done
         djnz wfilo, s3_wait_off
         djnz wfihi, s3_wait_off
+        ljmp s3_off_timeout
 
 s3_off_done:
         mov s3stage, #3
@@ -523,6 +538,7 @@ s3_rec_tick:
         djnz seclft, s3_rec_wait_boot
 
 s3_wdt_fallback:
+        mov matched, #1
         lcall timer0_stop
         address 0xf8a22178
         lcall read
@@ -559,6 +575,61 @@ delay:
         djnz inner, delay
         djnz outer, settle
         ljmp wake
+
+s3_wfi_timeout:
+        ; Match stock g_c51_code 0x4ad7..0x4aeb: publish 0x8051e001 at
+        ; 0xf8407fec, clear S3 resume magic, and recover via WDT0 reset.
+        mov a, #0x01
+        lcall write_diag
+        mov dptr, #0x7003
+        mov a, #0xe1
+        movx @dptr, a
+        mov s3stage, #7
+        mov matched, #1
+        address 0xf8000080
+        data 0
+        lcall write
+        ljmp s3_wdt_fallback
+
+s3_off_timeout:
+        ; Core domain failed to report off (SC_POWER_STAT[7:4] == 6): publish
+        ; 0x8051e002 at 0xf8407fec, clear S3 magic, release power-off request,
+        ; and recover via WDT0 reset instead of claiming S3 power-off succeeded.
+        mov a, #0x02
+        lcall write_diag
+        mov dptr, #0x7003
+        mov a, #0xe2
+        movx @dptr, a
+        mov s3stage, #7
+        mov matched, #1
+        address 0xf8000080
+        data 0
+        lcall write
+        address 0xf8000008
+        data 1
+        lcall write
+        ; Let the main core domain power rail settle before accessing WDT0 APB.
+        mov outer, #64
+s3_off_to_settle:
+        mov inner, #0
+s3_off_to_delay:
+        djnz inner, s3_off_to_delay
+        djnz outer, s3_off_to_settle
+        ljmp s3_wdt_fallback
+
+write_diag:
+        mov dptr, #0x7fec
+        movx @dptr, a
+        inc dptr
+        mov a, #0xe0
+        movx @dptr, a
+        inc dptr
+        mov a, #0x51
+        movx @dptr, a
+        inc dptr
+        mov a, #0x80
+        movx @dptr, a
+        ret
 
 copy_word:
         mov a, read0

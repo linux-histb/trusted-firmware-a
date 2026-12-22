@@ -77,6 +77,8 @@ def simulate(env, frame, count=None, event=1):
                 apb[0xF8001024] = frame
         elif op == 0x54:
             acc &= byte()
+        elif op == 0x55:
+            acc &= ram[byte()]
         elif op == 0x44:
             acc |= byte()
         elif op == 0x64:
@@ -111,7 +113,20 @@ def simulate(env, frame, count=None, event=1):
 
 
 
-def simulate_s3(env, frame=None, wake_sec=0, timer_ticks=0, allow_watchdog=False, fail_once_addr=None, mode=1):
+def simulate_s3(
+    env,
+    frame=None,
+    wake_sec=0,
+    timer_ticks=0,
+    allow_watchdog=False,
+    fail_once_addr=None,
+    mode=1,
+    wfi_stat=0xF0,
+    wfi_mask=None,
+    power_stat=0x60,
+    require_armed=True,
+    budget=200000,
+):
     """Execute the 8051 firmware in S3 mode up to core power-on or WDT fallback."""
     config = board_config(env)
     keys, _ = config
@@ -120,6 +135,8 @@ def simulate_s3(env, frame=None, wake_sec=0, timer_ticks=0, allow_watchdog=False
     xram = bytearray(0x8000)
     xram[0x7001] = mode
     xram[0x7002] = wake_sec
+    if wfi_mask is not None:
+        xram[0x7048] = wfi_mask
     xram[0x7004] = len(keys)
     for i, key in enumerate(keys):
         pos = 0x7008 + 4 * i
@@ -129,8 +146,8 @@ def simulate_s3(env, frame=None, wake_sec=0, timer_ticks=0, allow_watchdog=False
         0xF80000BC: 0x80510001,
         0xF8A230BC: 0x0,
         0xF8000000: 0x5,
-        0xF50400D8: 0xF0,
-        0xF8000040: 0x60,
+        0xF50400D8: wfi_stat,
+        0xF8000040: power_stat,
         0xF8000094: 0x02,
         0xF8A22178: 0x10,
     }
@@ -174,7 +191,7 @@ def simulate_s3(env, frame=None, wake_sec=0, timer_ticks=0, allow_watchdog=False
                     ticks_left = max(0, ticks_left - 1)
                 apb[0xF8002010] = 0
 
-    for _ in range(200000):
+    for _ in range(budget):
         op = byte()
         if op == 0x75:
             addr, val = byte(), byte()
@@ -202,6 +219,8 @@ def simulate_s3(env, frame=None, wake_sec=0, timer_ticks=0, allow_watchdog=False
                     apb[0xF8001024] = frame
         elif op == 0x54:
             acc &= byte()
+        elif op == 0x55:
+            acc &= ram[byte()]
         elif op == 0x44:
             acc |= byte()
         elif op == 0x64:
@@ -231,7 +250,7 @@ def simulate_s3(env, frame=None, wake_sec=0, timer_ticks=0, allow_watchdog=False
             break
         if allow_watchdog and apb.get(0xF8A2C008) == 3:
             break
-    if not armed:
+    if require_armed and not armed:
         raise AssertionError("S3 firmware never armed")
     return apb, xram, writes
 
@@ -387,6 +406,89 @@ class StandbyTests(unittest.TestCase):
         self.assertEqual(apb[0xF8000008], 1)
         self.assertEqual(xram[0x7003], 0x06)
         self.assertFalse(any(0xF8004000 <= a < 0xF8005000 for a, _ in writes))
+
+    def test_s3_wfi_timeout_wdt_recovery(self):
+        for mode in (1, 2):
+            with self.subTest(mode=mode):
+                apb, xram, writes = simulate_s3(
+                    {},
+                    allow_watchdog=True,
+                    mode=mode,
+                    wfi_stat=0x70,
+                    require_armed=False,
+                    budget=2000000,
+                )
+                self.assertEqual(
+                    int.from_bytes(xram[0x7FEC:0x7FF0], "little"), 0x8051E001
+                )
+                self.assertEqual(xram[0x7003], 0xE1)
+                self.assertNotEqual(xram[0x7000], 0xA5)
+                self.assertNotIn((0xF8000008, 0), writes)
+                self.assertEqual(apb[0xF8000080], 0)
+                self.assertEqual(apb[0xF8A22178], 0x01)
+                self.assertEqual(apb[0xF8A2CC00], 0x1ACCE551)
+                self.assertEqual(apb[0xF8A2C000], 0x100)
+                self.assertEqual(apb[0xF8A2C008], 3)
+
+    def test_s3_power_stat_timeout_wdt_recovery(self):
+        for mode in (1, 2):
+            with self.subTest(mode=mode):
+                apb, xram, writes = simulate_s3(
+                    {},
+                    allow_watchdog=True,
+                    mode=mode,
+                    power_stat=0x20,
+                    require_armed=False,
+                    budget=2000000,
+                )
+                self.assertEqual(
+                    int.from_bytes(xram[0x7FEC:0x7FF0], "little"), 0x8051E002
+                )
+                self.assertEqual(xram[0x7003], 0xE2)
+                self.assertNotEqual(xram[0x7000], 0xA5)
+                self.assertEqual(apb[0xF8000080], 0)
+                self.assertEqual(
+                    [v for a, v in writes if a == 0xF8000008], [0, 1]
+                )
+                self.assertLess(
+                    writes.index((0xF8000080, 0)),
+                    writes.index((0xF8000008, 1)),
+                )
+                self.assertEqual(apb[0xF8A22178], 0x01)
+                self.assertEqual(apb[0xF8A2CC00], 0x1ACCE551)
+                self.assertEqual(apb[0xF8A2C000], 0x100)
+                self.assertEqual(apb[0xF8A2C008], 3)
+
+    def test_s3_custom_wfi_mask_offlined_peers(self):
+        """Offlined/reset peer cores excluded via XDATA 0x7048 do not false-timeout."""
+        keys, _ = board_config({})
+        for mode in (1, 2):
+            with self.subTest(mode=mode):
+                apb, xram, _ = simulate_s3(
+                    {}, frame=keys[0], mode=mode, wfi_stat=0x10, wfi_mask=0x10
+                )
+                self.assertEqual(xram[0x7003], 0x06)
+                self.assertEqual(apb[0xF8000008], 1)
+                self.assertEqual(
+                    apb[0xF8000080], 0x66031013 if mode == 1 else 0
+                )
+                self.assertEqual(int.from_bytes(xram[0x7FEC:0x7FF0], "little"), 0)
+
+    def test_s3_wfi_timeout_wdt_apb_retry(self):
+        apb, xram, _ = simulate_s3(
+            {},
+            allow_watchdog=True,
+            wfi_stat=0x70,
+            fail_once_addr=0xF8A2C008,
+            require_armed=False,
+            budget=2000000,
+        )
+        self.assertEqual(
+            int.from_bytes(xram[0x7FEC:0x7FF0], "little"), 0x8051E001
+        )
+        self.assertEqual(xram[0x7003], 0xE1)
+        self.assertNotEqual(xram[0x7000], 0xA5)
+        self.assertEqual(apb[0xF8A2C008], 3)
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,8 +15,11 @@
 #define MCU_READY		(MCU_BASE + U(0x7000))
 #define MCU_COUNT		(MCU_BASE + U(0x7004))
 #define MCU_KEYS		(MCU_BASE + U(0x7008))
-#define MCU_TRACE		(MCU_BASE + U(0x7044))
 #define MCU_WAKE_SEC		(MCU_BASE + U(0x7040))
+#define MCU_TRACE		(MCU_BASE + U(0x7044))
+#define MCU_WFI_MASK		(MCU_BASE + U(0x7048))
+#define MCU_DIAG		(MCU_BASE + U(0x7fec))
+#define MCU_WFI_MASK_ALL	U(0xf0)
 #define MCU_START		(MCU_BASE + U(0xf000))
 #define MCU_ARMED		U(0xa5)
 #define MCU_FLAG_S3		(U(1) << 8)
@@ -40,6 +43,8 @@ CASSERT(ARRAY_SIZE(power_keys) > 0U, pmoc_keys_empty);
 CASSERT(ARRAY_SIZE(power_keys) <= 8U, pmoc_table_size);
 CASSERT(MCU_KEYS + 8U * 4U <= MCU_TRACE, pmoc_trace_overlaps_keys);
 CASSERT(MCU_WAKE_SEC + 4U <= MCU_TRACE, pmoc_trace_overlaps_wake_sec);
+CASSERT(MCU_TRACE + 4U <= MCU_WFI_MASK, pmoc_wfi_mask_overlaps_trace);
+CASSERT(MCU_WFI_MASK + 4U <= MCU_DIAG, pmoc_diag_overlaps_wfi_mask);
 
 static bool load_pmoc_image(uint32_t flags)
 {
@@ -105,6 +110,8 @@ bool gk6323_pmoc_prepare_s3(void)
 	wake_sec = mmio_read_32(MCU_WAKE_SEC);
 	mmio_write_32(MCU_WAKE_SEC, 0U);
 	mmio_write_32(MCU_TRACE, 0U);
+	mmio_write_32(MCU_WFI_MASK, MCU_WFI_MASK_ALL);
+	mmio_write_32(MCU_DIAG, 0U);
 	if (wake_sec > MCU_WAKE_SEC_MAX) {
 		wake_sec = MCU_WAKE_SEC_MAX;
 	}
@@ -126,11 +133,19 @@ bool gk6323_pmoc_prepare_off(void)
 	mmio_write_32(SYS_GEN0, 0U);
 	mmio_write_32(MCU_WAKE_SEC, 0U);
 	mmio_write_32(MCU_TRACE, 0U);
+	mmio_write_32(MCU_WFI_MASK, MCU_WFI_MASK_ALL);
+	mmio_write_32(MCU_DIAG, 0U);
 	if (!load_pmoc_image(MCU_FLAG_DEEP_OFF)) {
 		ERROR("GK6323: deep-off MCU busy or SRAM verification failed\n");
 		return false;
 	}
 	return true;
+}
+
+void gk6323_pmoc_set_wfi_mask(uint32_t mask)
+{
+	mmio_write_32(MCU_WFI_MASK, mask & MCU_WFI_MASK_ALL);
+	dsbsy();
 }
 
 void gk6323_pmoc_trace(uint32_t marker)

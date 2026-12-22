@@ -19,6 +19,7 @@ OPS = {
     "movx @dptr,a": 0xF0,
     "inc dptr": 0xA3,
     "anl a,#b": 0x54,
+    "anl a,b": 0x55,
     "orl a,#b": 0x44,
     "xrl a,#b": 0x64,
     "cjne a,b,r": 0xB5,
