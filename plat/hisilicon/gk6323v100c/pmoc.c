@@ -20,6 +20,7 @@
 #define MCU_START		(MCU_BASE + U(0xf000))
 #define MCU_ARMED		U(0xa5)
 #define MCU_FLAG_S3		(U(1) << 8)
+#define MCU_FLAG_DEEP_OFF	(U(2) << 8)
 #define MCU_WAKE_SEC_SHIFT	U(16)
 #define MCU_WAKE_SEC_MAX	U(255)
 #define SYS_GEN0		UL(0xf8000080)
@@ -116,6 +117,22 @@ bool gk6323_pmoc_prepare_s3(void)
 	return true;
 }
 
+bool gk6323_pmoc_prepare_off(void)
+{
+	if (!gk6323_pmoc_can_suspend()) {
+		return false;
+	}
+
+	mmio_write_32(SYS_GEN0, 0U);
+	mmio_write_32(MCU_WAKE_SEC, 0U);
+	mmio_write_32(MCU_TRACE, 0U);
+	if (!load_pmoc_image(MCU_FLAG_DEEP_OFF)) {
+		ERROR("GK6323: deep-off MCU busy or SRAM verification failed\n");
+		return false;
+	}
+	return true;
+}
+
 void gk6323_pmoc_trace(uint32_t marker)
 {
 	mmio_write_32(MCU_TRACE, marker);
@@ -130,7 +147,7 @@ void gk6323_pmoc_resume(void)
 	dsbsy();
 }
 
-void __dead2 gk6323_system_off(void)
+void __dead2 gk6323_pmoc_cold_standby(void)
 {
 	write_daifset(DISABLE_ALL_EXCEPTIONS);
 	gk6323_gic_cpuif_disable();

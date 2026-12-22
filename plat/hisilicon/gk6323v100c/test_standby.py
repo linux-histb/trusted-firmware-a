@@ -111,14 +111,14 @@ def simulate(env, frame, count=None, event=1):
 
 
 
-def simulate_s3(env, frame=None, wake_sec=0, timer_ticks=0, allow_watchdog=False, fail_once_addr=None):
+def simulate_s3(env, frame=None, wake_sec=0, timer_ticks=0, allow_watchdog=False, fail_once_addr=None, mode=1):
     """Execute the 8051 firmware in S3 mode up to core power-on or WDT fallback."""
     config = board_config(env)
     keys, _ = config
     data = assemble(SOURCE, config)
     ram = bytearray(256)
     xram = bytearray(0x8000)
-    xram[0x7001] = 1
+    xram[0x7001] = mode
     xram[0x7002] = wake_sec
     xram[0x7004] = len(keys)
     for i, key in enumerate(keys):
@@ -309,7 +309,7 @@ class StandbyTests(unittest.TestCase):
 
     def test_s3_resume_watchdog_fallback(self):
         apb, xram, writes = simulate_s3(
-            {}, frame=CM311_KEYS[0], timer_ticks=25, allow_watchdog=True
+            {}, frame=CM311_KEYS[0], timer_ticks=30, allow_watchdog=True
         )
         self.assertEqual(xram[0x7003], 0xEE)
         self.assertEqual(apb[0xF8000080], 0)
@@ -325,7 +325,7 @@ class StandbyTests(unittest.TestCase):
 
     def test_s3_watchdog_apb_timeout_recovers(self):
         apb, xram, writes = simulate_s3(
-            {}, frame=CM311_KEYS[0], timer_ticks=10, allow_watchdog=True,
+            {}, frame=CM311_KEYS[0], timer_ticks=15, allow_watchdog=True,
             fail_once_addr=0xF8002010,
         )
         self.assertEqual(xram[0x7003], 0xEE)
@@ -346,13 +346,47 @@ class StandbyTests(unittest.TestCase):
 
     def test_s3_stage7_wdt_apb_timeout_preserves_gate(self):
         apb, xram, _ = simulate_s3(
-            {}, frame=CM311_KEYS[0], timer_ticks=25, allow_watchdog=True,
+            {}, frame=CM311_KEYS[0], timer_ticks=30, allow_watchdog=True,
             fail_once_addr=0xF8A22178,
         )
         self.assertEqual(xram[0x7003], 0xEE)
         self.assertEqual(apb[0xF8A22178], 0x01)
         self.assertEqual(apb[0xF8A2C008], 3)
 
+
+    def test_deep_off_ir_wake(self):
+        apb, xram, writes = simulate_s3({}, frame=CM311_KEYS[0], mode=2)
+        self.assertEqual(apb[0xF80000BC], 0)
+        self.assertEqual(apb[0xF8A230BC], 0x200)
+        self.assertEqual(apb[0xF8000000], 0x4)
+        self.assertEqual(apb[0xF8000038], 0x00124F80)
+        self.assertEqual(apb[0xF8000080], 0)
+        self.assertEqual(apb[0xF8000094], 0)
+        self.assertEqual(apb[0xF8000008], 1)
+        self.assertEqual(apb[0xF8001000], 0)
+        self.assertEqual(apb[0xF8000048] & 0x30, 0x20)
+        self.assertEqual(xram[0x7003], 0x06)
+        self.assertNotIn(0xF8A2C008, apb)
+        self.assertEqual([v for a, v in writes if a == 0xF8000008], [0, 1])
+        self.assertLess(writes.index((0xF8001000, 0)), writes.index((0xF8000008, 1)))
+
+    def test_deep_off_cold_boot_watchdog_fallback(self):
+        apb, xram, writes = simulate_s3(
+            {}, frame=CM311_KEYS[0], timer_ticks=15, allow_watchdog=True, mode=2
+        )
+        self.assertEqual(apb[0xF8000080], 0)
+        self.assertEqual(apb[0xF8A22178], 0x01)
+        self.assertEqual(apb[0xF8A2C008], 3)
+        self.assertEqual([v for a, v in writes if a == 0xF8000008], [0, 1])
+        self.assertEqual(xram[0x7003], 0x06)
+
+    def test_deep_off_retain_leds(self):
+        env = dict(CUSTOM, HISTB_PMOC_LED_MODE="0")
+        apb, xram, writes = simulate_s3(env, frame=SIX[0], mode=2)
+        self.assertEqual(apb[0xF8000080], 0)
+        self.assertEqual(apb[0xF8000008], 1)
+        self.assertEqual(xram[0x7003], 0x06)
+        self.assertFalse(any(0xF8004000 <= a < 0xF8005000 for a, _ in writes))
 
 if __name__ == "__main__":
     unittest.main()

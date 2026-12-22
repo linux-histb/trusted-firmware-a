@@ -174,6 +174,56 @@ static void gk6323_pwr_domain_suspend_finish(const psci_power_state_t *target_st
 	gk6323_pmoc_trace(0x50U);
 }
 
+void __dead2 gk6323_system_off(void)
+{
+	size_t sram_len;
+
+	write_daifset(DISABLE_ALL_EXCEPTIONS);
+	gk6323_gic_cpuif_disable();
+
+	/*
+	 * Keep WDT0 clock available and disarm any stale countdown so either
+	 * the 8051 stage-7 recovery or legacy fallback can reset cleanly.
+	 */
+	mmio_clrsetbits_32(GK6323_WDT_GATE, BIT_32(4), BIT_32(0));
+	mdelay(1);
+	mmio_write_32(GK6323_WDT0 + 0xc00U, 0x1acce551U);
+	mmio_write_32(GK6323_WDT0 + 0x008U, 0U);
+	mmio_write_32(GK6323_WDT0 + 0x00cU, 1U);
+	mmio_write_32(GK6323_WDT0 + 0xc00U, 0U);
+	dsbsy();
+
+	sram_len = (size_t)(gk6323_s3_sram_end - gk6323_s3_sram_start);
+	if (plat_my_core_pos() == 0U &&
+	    sram_len <= (GK6323_S3_SRAM_STACK - GK6323_S3_SRAM_ADDR) &&
+	    gk6323_pmoc_prepare_off()) {
+		gk6323_gic_system_off();
+		/*
+		 * Linux arm64 smp_send_stop() parks secondary cores in
+		 * cpu_park_loop() (wfe(); wfi();). Pulse SEV until secondary
+		 * cores advance into WFI (STANDBYWFI bits 7:5 == 0xe0).
+		 */
+		for (unsigned int i = 0U; i < 100U; ++i) {
+			if ((mmio_read_32(GK6323_CPU_WFI_STAT) &
+			     GK6323_CPU_WFI_SEC_MASK) ==
+			    GK6323_CPU_WFI_SEC_MASK) {
+				break;
+			}
+			dsbsy();
+			sev();
+			udelay(100);
+		}
+
+		memcpy((void *)GK6323_S3_SRAM_ADDR, gk6323_s3_sram_start,
+		       sram_len);
+		flush_dcache_range(GK6323_S3_SRAM_ADDR, sram_len);
+		console_flush();
+		gk6323_s3_jump_sram(0U, 0U, GK6323_S3_SRAM_ADDR);
+	}
+
+	gk6323_pmoc_cold_standby();
+}
+
 static void __dead2 gk6323_system_reset(void)
 {
 	mmio_clrsetbits_32(GK6323_WDT_GATE, BIT_32(4), BIT_32(0));

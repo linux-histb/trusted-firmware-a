@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 #include <stdint.h>
 
+#include <arch_helpers.h>
 #include <drivers/arm/gicv3.h>
 #include <lib/mmio.h>
 #include <plat/common/platform.h>
@@ -178,4 +179,22 @@ void gk6323_gic_resume(void)
 	gicv3_distif_init_restore(&gk6323_dist_ctx);
 	gk6323_rdistif_restore(core);
 	gicv3_cpuif_enable(core);
+}
+
+void gk6323_gic_system_off(void)
+{
+	/*
+	 * Disable distributor forwarding and clear all per-CPU SGI/PPI enables
+	 * and pending bits so parked secondary cores cannot be woken out of
+	 * WFI by a stale interrupt during core-domain power-down.
+	 */
+	mmio_write_32(GK6323_GICD + GICD_CTLR, 0U);
+	for (unsigned int core = 0U; core < PLATFORM_CORE_COUNT; core++) {
+		uintptr_t sgi = gk6323_rdistif_base_addrs[core] +
+				GK6323_GICR_SGI_BASE;
+
+		mmio_write_32(sgi + U(0x0180), U(0xffffffff));
+		mmio_write_32(sgi + U(0x0280), U(0xffffffff));
+	}
+	dsbsy();
 }

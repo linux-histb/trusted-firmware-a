@@ -6,7 +6,7 @@
 ; for each little-endian word. ADDRESS and DATA expand to four MOVs.
 ; XDATA 0x7000..0x7003:
 ;   0x7000 ready (0xa5 when armed)
-;   0x7001 mode  (0 = cold standby, non-zero = S3 suspend-to-RAM)
+;   0x7001 mode  (0 = legacy cold standby, 1 = S3 suspend-to-RAM, 2 = deep power-off)
 ;   0x7002 wake_sec (0 = IR-only, 1..255 = optional Timer0 wake seconds)
 ;   0x7003 breadcrumb (S3 stage marker; 0xee = resume watchdog cold recovery)
 ;
@@ -400,9 +400,18 @@ s3_wake:
         data led_wake
         lcall write
         endif_leds
-        ; Publish S3 resume magic and clear SC_GEN5 bit 1 before power-on.
+        ; Publish S3 resume magic (mode 1) or zero for cold boot (mode 2),
+        ; matching stock g_c51_code 0x5415/0x542e.
         address 0xf8000080
+        mov dptr, #0x7001
+        movx a, @dptr
+        xrl a, #2
+        jz s3_wake_cold_magic
         data 0x66031013
+        sjmp s3_wake_write_magic
+s3_wake_cold_magic:
+        data 0
+s3_wake_write_magic:
         lcall write
         address 0xf8000094
         lcall read
@@ -414,11 +423,19 @@ s3_wake:
         mov dptr, #0x7003
         mov a, #0x06
         movx @dptr, a
-        ; Power main SoC core domain ON. BL31 warm resume halts 8051.
+        ; Power main SoC core domain ON. BL31 warm resume or cold boot halts 8051.
         address 0xf8000008
         data 1
         lcall write
 
+        ; Deep power-off (mode 2) enters cold boot directly into stage 7 wait.
+        mov dptr, #0x7001
+        movx a, @dptr
+        xrl a, #2
+        jnz s3_warm_watchdog
+        ljmp s3_cold_boot_wait
+
+s3_warm_watchdog:
         ; Safety watchdog: if BL31 does not halt the 8051 within 15 s (or if
         ; Timer0 fails to tick / APB times out), recover via always-on core
         ; power-cycle into a clean cold boot.
@@ -480,13 +497,14 @@ s3_rec_delay:
         data 1
         lcall write
 
-        ; Give cold-boot BL31 up to 10 s to halt 8051 before WDT0 fallback.
+s3_cold_boot_wait:
+        ; Give cold-boot BL31 up to 15 s to halt 8051 before WDT0 fallback.
         ; Keep a bounded software loop in case U-Boot reprograms Timer0.
         mov s3stage, #7
-        mov seclft, #10
+        mov seclft, #15
         mov wdlo, #0
         mov wdmid, #0
-        mov wdhi, #135
+        mov wdhi, #200
         lcall timer0_start
 s3_rec_wait_boot:
         address 0xf8002010
