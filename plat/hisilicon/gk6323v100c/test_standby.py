@@ -293,10 +293,13 @@ class StandbyTests(unittest.TestCase):
         self.assertEqual(apb[0xF8000080], 0x66031013)
         self.assertEqual(apb[0xF8000094], 0x0)
         self.assertEqual(apb[0xF8000008], 1)
+        self.assertEqual(apb[0xF8001000], 0)
+        self.assertEqual(apb[0xF8000048] & 0x30, 0x20)
         self.assertEqual(xram[0x7003], 0x06)
         self.assertNotIn(0xF8A2C008, apb)
         self.assertIn((0xF8000008, 0), writes)
         self.assertIn((0xF8000008, 1), writes)
+        self.assertLess(writes.index((0xF8001000, 0)), writes.index((0xF8000008, 1)))
 
     def test_s3_timer_wake(self):
         apb, xram, _ = simulate_s3({}, frame=None, wake_sec=3, timer_ticks=3)

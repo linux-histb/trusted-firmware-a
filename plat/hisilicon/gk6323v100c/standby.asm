@@ -286,6 +286,22 @@ timer0_stop:
         lcall write
         ret
 
+ir_disable:
+        ; Match stock g_c51_code 0x6146: stop IR and assert IR reset before
+        ; powering the main SoC core domain back on.
+        address 0xf8001000
+        data 0
+        lcall write
+        address 0xf8000048
+        lcall read
+        lcall copy_word
+        mov a, read0
+        orl a, #0x20
+        anl a, #0xef
+        mov write0, a
+        lcall write
+        ret
+
 s3_enter:
         ; Wait for the SRAM helper to publish 0x80510001 at 0xf80000bc.
 s3_wait_handoff:
@@ -375,6 +391,7 @@ s3_off_done:
 s3_wake:
         mov s3stage, #4
         lcall timer0_stop
+        lcall ir_disable
         mov dptr, #0x7003
         mov a, #0x05
         movx @dptr, a
