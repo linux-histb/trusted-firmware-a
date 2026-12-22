@@ -111,8 +111,6 @@ def simulate(env, frame, count=None, event=1):
     return apb, accesses
 
 
-
-
 def simulate_s3(
     env,
     frame=None,
@@ -126,6 +124,12 @@ def simulate_s3(
     power_stat=0x60,
     require_armed=True,
     budget=200000,
+    wake_flags=0,
+    cec_frames=None,
+    ir_after_ticks=0,
+    cec_after_ticks=0,
+    stale_mailboxes=False,
+    return_ram=False,
 ):
     """Execute the 8051 firmware in S3 mode up to core power-on or WDT fallback."""
     config = board_config(env)
@@ -134,15 +138,21 @@ def simulate_s3(
     ram = bytearray(256)
     xram = bytearray(0x8000)
     xram[0x7001] = mode
-    xram[0x7002] = wake_sec
+    xram[0x7002] = 1 if wake_sec else 0
+    xram[0x7040:0x7044] = wake_sec.to_bytes(4, "little")
+    xram[0x704C:0x7050] = wake_flags.to_bytes(4, "little")
     if wfi_mask is not None:
         xram[0x7048] = wfi_mask
+    if stale_mailboxes:
+        for off in range(0x7FF0, 0x8000, 4):
+            xram[off : off + 4] = (0xDEADBEEF).to_bytes(4, "little")
     xram[0x7004] = len(keys)
     for i, key in enumerate(keys):
         pos = 0x7008 + 4 * i
         xram[pos : pos + 4] = key.to_bytes(4, "little")
     apb = {
         0xF8004400: 0x80,
+        0xF8000048: 0x01900020,
         0xF80000BC: 0x80510001,
         0xF8A230BC: 0x0,
         0xF8000000: 0x5,
@@ -150,11 +160,30 @@ def simulate_s3(
         0xF8000040: power_stat,
         0xF8000094: 0x02,
         0xF8A22178: 0x10,
+        0xF8CE4808: 0x00010400,
     }
     writes = []
+    cec_fifo = []
+    cec_pending = list(cec_frames) if cec_frames else []
     pc = dptr = acc = 0
     armed = False
     ticks_left = timer_ticks
+    ticks_done = 0
+    ir_injected = False
+    cec_injected = False
+
+    def inject_pending():
+        nonlocal ir_injected, cec_injected
+        if not armed:
+            return
+        if frame is not None and not ir_injected and ticks_done >= ir_after_ticks:
+            apb[0xF800102C] = 1 << 16
+            apb[0xF8001024] = frame
+            ir_injected = True
+        if cec_pending and not cec_injected and ticks_done >= cec_after_ticks:
+            cec_fifo.extend(cec_pending)
+            apb[0xF8CE4034] = apb.get(0xF8CE4034, 0) | 0x1000
+            cec_injected = True
 
     def byte():
         nonlocal pc
@@ -168,7 +197,7 @@ def simulate_s3(
             pc += delta if delta < 128 else delta - 256
 
     def bridge(cmd):
-        nonlocal ticks_left, fail_once_addr
+        nonlocal ticks_left, ticks_done, fail_once_addr
         addr = int.from_bytes(ram[0x93:0x97], "little")
         if fail_once_addr is not None and addr == fail_once_addr:
             fail_once_addr = None
@@ -177,19 +206,41 @@ def simulate_s3(
         if cmd == 1:
             if addr == 0xF8002010 and (apb.get(0xF8002008, 0) & 0x80) and ticks_left > 0:
                 apb[0xF8002010] = 1
-            ram[0xA1:0xA5] = apb.get(addr, 0).to_bytes(4, "little")
+            if addr == 0xF8CE480C:
+                if cec_fifo:
+                    depth = min(len(cec_fifo), 3)
+                    val = (cec_fifo[0][0] & ~0x30) | (depth << 4)
+                else:
+                    val = 0
+                ram[0xA1:0xA5] = val.to_bytes(4, "little")
+            elif addr == 0xF8CE4838:
+                val = cec_fifo[0][1] if cec_fifo else 0
+                ram[0xA1:0xA5] = val.to_bytes(4, "little")
+            else:
+                ram[0xA1:0xA5] = apb.get(addr, 0).to_bytes(4, "little")
             ram[0x91] = 2
         elif cmd == 3:
             val = int.from_bytes(ram[0x9A:0x9E], "little")
-            apb[addr] = val
             writes.append((addr, val))
             ram[0x91] = 0
-            if addr == 0xF8001030:
-                apb[0xF800102C] = 0
-            elif addr == 0xF800200C:
-                if apb.get(0xF8002010, 0) & 1:
-                    ticks_left = max(0, ticks_left - 1)
-                apb[0xF8002010] = 0
+            if addr == 0xF8CE4034:
+                apb[addr] = apb.get(addr, 0) & ~val
+            elif addr == 0xF8CE4808:
+                if val & (1 << 30):
+                    cec_fifo.clear()
+                if (val & (1 << 29)) and cec_fifo:
+                    cec_fifo.pop(0)
+                apb[addr] = val & ~((1 << 30) | (1 << 29))
+            else:
+                apb[addr] = val
+                if addr == 0xF8001030:
+                    apb[0xF800102C] = 0
+                elif addr == 0xF800200C:
+                    if apb.get(0xF8002010, 0) & 1:
+                        ticks_left = max(0, ticks_left - 1)
+                        ticks_done += 1
+                    apb[0xF8002010] = 0
+                    inject_pending()
 
     for _ in range(budget):
         op = byte()
@@ -214,9 +265,7 @@ def simulate_s3(
             xram[dptr] = acc
             if dptr == 0x7000 and acc == 0xA5:
                 armed = True
-                if frame is not None:
-                    apb[0xF800102C] = 1 << 16
-                    apb[0xF8001024] = frame
+                inject_pending()
         elif op == 0x54:
             acc &= byte()
         elif op == 0x55:
@@ -252,6 +301,8 @@ def simulate_s3(
             break
     if require_armed and not armed:
         raise AssertionError("S3 firmware never armed")
+    if return_ram:
+        return apb, xram, writes, ram
     return apb, xram, writes
 
 
@@ -302,7 +353,6 @@ class StandbyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             board_config({"HISTB_PMOC_LED_MODE": "2"})
 
-
     def test_s3_ir_wake(self):
         apb, xram, writes = simulate_s3({}, frame=CM311_KEYS[0])
         self.assertEqual(apb[0xF80000BC], 0)
@@ -315,16 +365,158 @@ class StandbyTests(unittest.TestCase):
         self.assertEqual(apb[0xF8001000], 0)
         self.assertEqual(apb[0xF8000048] & 0x30, 0x20)
         self.assertEqual(xram[0x7003], 0x06)
+        self.assertEqual(int.from_bytes(xram[0x7FF0:0x7FF4], "little"), CM311_KEYS[0])
+        self.assertEqual(int.from_bytes(xram[0x7FF4:0x7FF8], "little"), 0)
+        self.assertEqual(int.from_bytes(xram[0x7FF8:0x7FFC], "little"), 1)
+        self.assertEqual(int.from_bytes(xram[0x7FFC:0x8000], "little"), 0)
         self.assertNotIn(0xF8A2C008, apb)
         self.assertIn((0xF8000008, 0), writes)
         self.assertIn((0xF8000008, 1), writes)
         self.assertLess(writes.index((0xF8001000, 0)), writes.index((0xF8000008, 1)))
+        self.assertFalse(any(0xF8CE0000 <= a < 0xF8CF0000 for a, _ in writes))
 
     def test_s3_timer_wake(self):
         apb, xram, _ = simulate_s3({}, frame=None, wake_sec=3, timer_ticks=3)
         self.assertEqual(apb[0xF8000080], 0x66031013)
         self.assertEqual(apb[0xF8000008], 1)
         self.assertEqual(xram[0x7003], 0x06)
+        self.assertEqual(int.from_bytes(xram[0x7FF0:0x7FF4], "little"), 0)
+        self.assertEqual(int.from_bytes(xram[0x7FF4:0x7FF8], "little"), 0)
+        self.assertEqual(int.from_bytes(xram[0x7FF8:0x7FFC], "little"), 2)
+        self.assertEqual(int.from_bytes(xram[0x7FFC:0x8000], "little"), 3)
+
+    def test_s3_timer_wake_over_255_and_carry_borrow(self):
+        """Full 32-bit countdown exceeds 255 s and handles byte0<->byte1 borrow/carry."""
+        apb, xram, _ = simulate_s3(
+            {}, frame=None, wake_sec=260, timer_ticks=260, budget=500000
+        )
+        self.assertEqual(apb[0xF8000080], 0x66031013)
+        self.assertEqual(apb[0xF8000008], 1)
+        self.assertEqual(int.from_bytes(xram[0x7FF0:0x7FF4], "little"), 0)
+        self.assertEqual(int.from_bytes(xram[0x7FF4:0x7FF8], "little"), 0)
+        self.assertEqual(int.from_bytes(xram[0x7FF8:0x7FFC], "little"), 2)
+        self.assertEqual(int.from_bytes(xram[0x7FFC:0x8000], "little"), 260)
+
+    def test_s3_timer_32bit_multibyte_borrow(self):
+        """Multi-byte borrow across bytes 0->1->2->3 in dec_sec."""
+        for start, expected in (
+            (0x00010001, 0x0000FFFF),
+            (0x01000001, 0x00FFFFFF),
+            (0x10000000, 0x0FFFFFFE),
+        ):
+            with self.subTest(start=hex(start)):
+                apb, xram, _, ram = simulate_s3(
+                    {},
+                    frame=CM311_KEYS[1],
+                    wake_sec=start,
+                    timer_ticks=2,
+                    ir_after_ticks=2,
+                    return_ram=True,
+                )
+                self.assertEqual(apb[0xF8000008], 1)
+                self.assertEqual(int.from_bytes(ram[0x2E:0x32], "little"), expected)
+                self.assertEqual(int.from_bytes(xram[0x7FF0:0x7FF4], "little"), CM311_KEYS[1])
+                self.assertEqual(int.from_bytes(xram[0x7FF8:0x7FFC], "little"), 1)
+                self.assertEqual(int.from_bytes(xram[0x7FFC:0x8000], "little"), 2)
+
+    def test_s3_ir_wake_elapsed_seconds_and_stale_mailbox_clear(self):
+        """Elapsed standby seconds increment without a wake alarm and stale mailboxes clear."""
+        apb, xram, _ = simulate_s3(
+            {},
+            frame=CM311_KEYS[2],
+            wake_sec=0,
+            timer_ticks=5,
+            ir_after_ticks=5,
+            stale_mailboxes=True,
+        )
+        self.assertEqual(apb[0xF8000008], 1)
+        self.assertEqual(int.from_bytes(xram[0x7FF0:0x7FF4], "little"), CM311_KEYS[2])
+        self.assertEqual(int.from_bytes(xram[0x7FF4:0x7FF8], "little"), 0)
+        self.assertEqual(int.from_bytes(xram[0x7FF8:0x7FFC], "little"), 1)
+        self.assertEqual(int.from_bytes(xram[0x7FFC:0x8000], "little"), 5)
+
+    def test_s3_hdmi_cec_wake_opcodes(self):
+        """HDMI CEC standby wake matches vendor opcodes in S3 and deep-off modes."""
+        cases = (
+            ("image_view_on", 0x0400, 0x00000004),
+            ("text_view_on", 0x0400, 0x0000000D),
+            ("ucp_power", 0x0401, 0x00004044),
+            ("ucp_power_on", 0x0401, 0x00006D44),
+        )
+        for mode in (1, 2):
+            for name, status, word0 in cases:
+                with self.subTest(mode=mode, name=name):
+                    apb, xram, writes = simulate_s3(
+                        {},
+                        frame=None,
+                        mode=mode,
+                        wake_flags=1,
+                        timer_ticks=4,
+                        cec_after_ticks=4,
+                        cec_frames=[(status, word0)],
+                    )
+                    self.assertEqual(apb[0xF8000008], 1)
+                    self.assertEqual(
+                        apb[0xF8000080], 0x66031013 if mode == 1 else 0
+                    )
+                    self.assertIn((0xF8CE4824, 0x00000010), writes)
+                    self.assertIn((0xF8CE4030, 0x00001000), writes)
+                    self.assertIn((0xF8CE4824, 0x00000000), writes)
+                    self.assertIn((0xF8CE4030, 0x00000000), writes)
+                    self.assertEqual(apb[0xF8CE4824], 0)
+                    self.assertEqual(apb[0xF8CE4030], 0)
+                    # HDMI AON clocks gated off and resets re-asserted on cec_disable.
+                    self.assertEqual(apb[0xF8000048] & 0x01F80000, 0x01900000)
+                    self.assertEqual(int.from_bytes(xram[0x7FF0:0x7FF4], "little"), 0)
+                    self.assertEqual(int.from_bytes(xram[0x7FF4:0x7FF8], "little"), 0)
+                    self.assertEqual(int.from_bytes(xram[0x7FF8:0x7FFC], "little"), 3)
+                    self.assertEqual(int.from_bytes(xram[0x7FFC:0x8000], "little"), 4)
+
+    def test_s3_hdmi_cec_ignores_non_wake_and_error_frames(self):
+        """Non-wake, malformed, and error CEC frames are drained without false wakeup."""
+        frames = [
+            (0x0480, 0x00000004),  # RX_ERROR set on Image View On -> ignore
+            (0x0400, 0x00004044),  # RX_COUNT=0 malformed UCP with stale 0x40 -> ignore
+            (0x0401, 0x00004144),  # UCP Volume Up (0x41) -> ignore
+        ]
+        # Verify those 3 alone do NOT wake: wait for Timer0 wake after 2 ticks.
+        apb, xram, _ = simulate_s3(
+            {},
+            frame=None,
+            wake_sec=2,
+            timer_ticks=2,
+            wake_flags=1,
+            cec_frames=frames,
+        )
+        self.assertEqual(apb[0xF8000008], 1)
+        self.assertEqual(int.from_bytes(xram[0x7FF8:0x7FFC], "little"), 2)
+        self.assertEqual(int.from_bytes(xram[0x7FFC:0x8000], "little"), 2)
+
+        # Now queue 2 non-wake frames followed by Image View On in the 3-deep FIFO.
+        apb, xram, _ = simulate_s3(
+            {},
+            frame=None,
+            wake_flags=1,
+            cec_frames=[
+                (0x0400, 0x0000008F),  # Give Device Power Status -> ignore
+                (0x0400, 0x00000036),  # Standby -> ignore
+                (0x0400, 0x00000004),  # Image View On -> wake
+            ],
+        )
+        self.assertEqual(apb[0xF8000008], 1)
+        self.assertEqual(int.from_bytes(xram[0x7FF8:0x7FFC], "little"), 3)
+
+    def test_s3_hdmi_cec_apb_timeout_degrades_safely(self):
+        """An APB timeout on HDMI CEC disables CEC cleanly without breaking IR wake."""
+        apb, xram, _ = simulate_s3(
+            {},
+            frame=CM311_KEYS[0],
+            wake_flags=1,
+            fail_once_addr=0xF8CE4034,
+        )
+        self.assertEqual(apb[0xF8000008], 1)
+        self.assertEqual(int.from_bytes(xram[0x7FF0:0x7FF4], "little"), CM311_KEYS[0])
+        self.assertEqual(int.from_bytes(xram[0x7FF8:0x7FFC], "little"), 1)
 
     def test_s3_resume_watchdog_fallback(self):
         apb, xram, writes = simulate_s3(
@@ -361,8 +553,6 @@ class StandbyTests(unittest.TestCase):
         self.assertEqual(apb[0xF8000008], 1)
         self.assertEqual(xram[0x7003], 0x06)
 
-
-
     def test_s3_stage7_wdt_apb_timeout_preserves_gate(self):
         apb, xram, _ = simulate_s3(
             {}, frame=CM311_KEYS[0], timer_ticks=30, allow_watchdog=True,
@@ -371,7 +561,6 @@ class StandbyTests(unittest.TestCase):
         self.assertEqual(xram[0x7003], 0xEE)
         self.assertEqual(apb[0xF8A22178], 0x01)
         self.assertEqual(apb[0xF8A2C008], 3)
-
 
     def test_deep_off_ir_wake(self):
         apb, xram, writes = simulate_s3({}, frame=CM311_KEYS[0], mode=2)
@@ -385,6 +574,8 @@ class StandbyTests(unittest.TestCase):
         self.assertEqual(apb[0xF8001000], 0)
         self.assertEqual(apb[0xF8000048] & 0x30, 0x20)
         self.assertEqual(xram[0x7003], 0x06)
+        self.assertEqual(int.from_bytes(xram[0x7FF0:0x7FF4], "little"), CM311_KEYS[0])
+        self.assertEqual(int.from_bytes(xram[0x7FF8:0x7FFC], "little"), 1)
         self.assertNotIn(0xF8A2C008, apb)
         self.assertEqual([v for a, v in writes if a == 0xF8000008], [0, 1])
         self.assertLess(writes.index((0xF8001000, 0)), writes.index((0xF8000008, 1)))
@@ -489,6 +680,7 @@ class StandbyTests(unittest.TestCase):
         self.assertEqual(xram[0x7003], 0xE1)
         self.assertNotEqual(xram[0x7000], 0xA5)
         self.assertEqual(apb[0xF8A2C008], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

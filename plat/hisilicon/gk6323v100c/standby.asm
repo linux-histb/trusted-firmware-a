@@ -4,21 +4,31 @@
 ;
 ; MOVX addresses local RAM. The APB bridge uses four consecutive SFRs
 ; for each little-endian word. ADDRESS and DATA expand to four MOVs.
-; XDATA 0x7000..0x7003:
+; XDATA 0x7000..0x704f (AP 0xf8407000..0xf840704f):
 ;   0x7000 ready (0xa5 when armed)
 ;   0x7001 mode  (0 = legacy cold standby, 1 = S3 suspend-to-RAM, 2 = deep power-off)
-;   0x7002 wake_sec (0 = IR-only, 1..255 = optional Timer0 wake seconds)
+;   0x7002 timer_active mirror flag (0 = IR/CEC-only, 1 = 32-bit wake_sec armed)
 ;   0x7003 breadcrumb (S3 stage marker; 0xe1 = WFI timeout, 0xe2 = power-off
 ;          timeout, 0xee = resume watchdog cold recovery)
-; XDATA 0x7fec..0x7fef (AP 0xf8407fec):
-;   little-endian diagnostic word (0x8051e001 = WFI timeout, matching stock
-;   g_c51_code 0x4ad7..0x4aeb; 0x8051e002 = SC_POWER_STAT power-off timeout)
+;   0x7004 count (1..8 NEC wake keys)
+;   0x7008..0x7027 power_keys (up to 8 little-endian 32-bit NEC IR frames)
+;   0x7040..0x7043 wake_sec (full 32-bit little-endian Timer0 countdown seconds)
+;   0x7044..0x7047 trace (BL31 S3 trace marker)
+;   0x7048..0x704b wfi_mask (bits 7:4 = CPU3..CPU0 WFI mask; default 0xf0)
+;   0x704c..0x704f wake_flags (bit 0 = enable HDMI AON CEC standby wake)
+; XDATA 0x7fec..0x7fff (AP 0xf8407fec..0xf8407fff):
+;   0x7fec..0x7fef diag (0x8051e001 = WFI timeout, matching stock g_c51_code
+;                  0x4ad7..0x4aeb; 0x8051e002 = SC_POWER_STAT power-off timeout)
+;   0x7ff0..0x7ff3 wake_key_lo (matched 32-bit LE IR frame, or 0)
+;   0x7ff4..0x7ff7 wake_key_hi (0)
+;   0x7ff8..0x7ffb wake_reason (0 = none, 1 = IR, 2 = Timer, 3 = HDMI_CEC)
+;   0x7ffc..0x7fff standby_sec (32-bit LE elapsed standby seconds)
 ;
 ; s3stage values:
 ;   0 = cold standby
 ;   1 = S3 waiting for SRAM handoff (0xf80000bc == 0x80510001)
 ;   2 = S3 handoff acked, powering off main SoC core domain
-;   3 = S3 core domain powered off, polling IR + optional wake timer
+;   3 = S3 core domain powered off, polling IR + optional CEC + 32-bit Timer0
 ;   4 = S3 wake requested, powering core domain on
 ;   5 = S3 resume watchdog waiting for BL31 to halt 8051
 ;   6 = S3 recovery: clear S3 magic and power-cycle core domain
@@ -27,6 +37,8 @@ status  equ 0x91
 command equ 0x92
 write0  equ 0x9a
 write1  equ 0x9b
+write2  equ 0x9c
+write3  equ 0x9d
 read0   equ 0xa1
 read1   equ 0xa2
 read2   equ 0xa3
@@ -46,10 +58,46 @@ wdlo    equ 0x2a
 wdmid   equ 0x2b
 wdhi    equ 0x2c
 wfimsk  equ 0x2d
+sec0    equ 0x2e
+sec1    equ 0x2f
+sec2    equ 0x30
+sec3    equ 0x31
+timact  equ 0x32
+elap0   equ 0x33
+elap1   equ 0x34
+elap2   equ 0x35
+elap3   equ 0x36
+cecen   equ 0x37
+wakersn equ 0x38
+wakek0  equ 0x39
+wakek1  equ 0x3a
+wakek2  equ 0x3b
+wakek3  equ 0x3c
+tmp     equ 0x3d
+tmp2    equ 0x3e
+s3armed equ 0x3f
 
         mov matched, #0
         mov s3stage, #0
         mov seclft, #0
+        mov sec0, #0
+        mov sec1, #0
+        mov sec2, #0
+        mov sec3, #0
+        mov timact, #0
+        mov elap0, #0
+        mov elap1, #0
+        mov elap2, #0
+        mov elap3, #0
+        mov cecen, #0
+        mov wakersn, #0
+        mov wakek0, #0
+        mov wakek1, #0
+        mov wakek2, #0
+        mov wakek3, #0
+        mov s3armed, #0
+        mov sp, #0x3f
+        lcall publish_wake_info
         mov dptr, #0x7001
         movx a, @dptr
         jz restart
@@ -173,24 +221,58 @@ drain:
         djnz busy, drain
         ljmp restart
 ready:
-        mov dptr, #0x7000
-        mov a, #0xa5
-        movx @dptr, a
         mov a, s3stage
-        jz poll
+        jz ready_arm
+        mov a, s3armed
+        jnz ready_rearm
+        mov s3armed, #1
+        ; Load full 32-bit little-endian wake_sec from XDATA 0x7040..0x7043.
+        mov dptr, #0x7040
+        movx a, @dptr
+        mov sec0, a
+        inc dptr
+        movx a, @dptr
+        mov sec1, a
+        inc dptr
+        movx a, @dptr
+        mov sec2, a
+        inc dptr
+        movx a, @dptr
+        mov sec3, a
+        mov timact, #0
+        mov a, sec0
+        jnz ready_has_timer
+        mov a, sec1
+        jnz ready_has_timer
+        mov a, sec2
+        jnz ready_has_timer
+        mov a, sec3
+        jz ready_check_cec
+ready_has_timer:
+        mov timact, #1
+ready_check_cec:
+        ; Gate HDMI AON CEC polling on MCU_WAKE_FLAGS (0x704c) bit 0.
+        mov dptr, #0x704c
+        movx a, @dptr
+        anl a, #1
+        mov cecen, a
+        lcall timer0_start
+ready_rearm:
+        lcall cec_init
         mov dptr, #0x7003
         mov a, #0x04
         movx @dptr, a
-        mov dptr, #0x7002
-        movx a, @dptr
-        mov seclft, a
-        jz poll
-        lcall timer0_start
+ready_arm:
+        mov dptr, #0x7000
+        mov a, #0xa5
+        movx @dptr, a
 poll:
         lcall events
         jnz have_event
-        mov a, seclft
+        mov a, s3stage
         jz poll
+        lcall cec_poll
+        jnz poll_cec_wake
         address 0xf8002010
         lcall read
         mov a, read0
@@ -199,7 +281,25 @@ poll:
         address 0xf800200c
         data 1
         lcall write
-        djnz seclft, poll
+        lcall inc_elap
+        lcall publish_standby_sec
+        mov a, timact
+        jz poll
+        lcall dec_sec
+        jz poll
+        mov wakek0, #0
+        mov wakek1, #0
+        mov wakek2, #0
+        mov wakek3, #0
+        mov wakersn, #2
+        mov matched, #1
+        ljmp s3_wake
+poll_cec_wake:
+        mov wakek0, #0
+        mov wakek1, #0
+        mov wakek2, #0
+        mov wakek3, #0
+        mov wakersn, #3
         mov matched, #1
         ljmp s3_wake
 have_event:
@@ -228,10 +328,20 @@ next:
         inc dptr
         movx a, @dptr
         cjne a, read3, skip0
+        mov a, read0
+        mov wakek0, a
+        mov a, read1
+        mov wakek1, a
+        mov a, read2
+        mov wakek2, a
+        mov a, read3
+        mov wakek3, a
+        mov wakersn, #1
         mov matched, #1
         lcall ack
         mov a, s3stage
         jnz s3_wake_hit
+        lcall publish_wake_info
         ljmp wake
 s3_wake_hit:
         ljmp s3_wake
@@ -262,6 +372,345 @@ ack:
         address 0xf8001030
         data 0x0f
         lcall write
+        ret
+
+inc_a:
+        ; Return (A + 1) & 0xff using only the closed assembler opcode subset.
+        xrl a, #0xff
+        mov tmp, a
+        djnz tmp, inc_a_done
+inc_a_done:
+        mov a, tmp
+        xrl a, #0xff
+        ret
+
+inc_elap:
+        ; Increment 32-bit little-endian elapsed standby seconds (elap0..elap3).
+        mov a, elap0
+        lcall inc_a
+        mov elap0, a
+        jnz inc_elap_done
+        mov a, elap1
+        lcall inc_a
+        mov elap1, a
+        jnz inc_elap_done
+        mov a, elap2
+        lcall inc_a
+        mov elap2, a
+        jnz inc_elap_done
+        mov a, elap3
+        lcall inc_a
+        mov elap3, a
+inc_elap_done:
+        ret
+
+dec_sec:
+        ; Decrement nonzero 32-bit little-endian countdown (sec0..sec3).
+        ; Return A = 1 when the counter reaches 0, A = 0 otherwise.
+        mov a, sec0
+        jnz dec_b0
+        mov sec0, #0xff
+        mov a, sec1
+        jnz dec_b1
+        mov sec1, #0xff
+        mov a, sec2
+        jnz dec_b2
+        mov sec2, #0xff
+        djnz sec3, dec_nonzero
+        sjmp dec_nonzero
+dec_b2:
+        djnz sec2, dec_nonzero
+        sjmp dec_nonzero
+dec_b1:
+        djnz sec1, dec_nonzero
+        sjmp dec_nonzero
+dec_b0:
+        djnz sec0, dec_nonzero
+        mov a, sec1
+        jnz dec_nonzero
+        mov a, sec2
+        jnz dec_nonzero
+        mov a, sec3
+        jnz dec_nonzero
+        mov a, #1
+        ret
+dec_nonzero:
+        mov a, #0
+        ret
+
+publish_standby_sec:
+        mov dptr, #0x7ffc
+        mov a, elap0
+        movx @dptr, a
+        inc dptr
+        mov a, elap1
+        movx @dptr, a
+        inc dptr
+        mov a, elap2
+        movx @dptr, a
+        inc dptr
+        mov a, elap3
+        movx @dptr, a
+        ret
+
+publish_wake_info:
+        mov dptr, #0x7ff0
+        mov a, wakek0
+        movx @dptr, a
+        inc dptr
+        mov a, wakek1
+        movx @dptr, a
+        inc dptr
+        mov a, wakek2
+        movx @dptr, a
+        inc dptr
+        mov a, wakek3
+        movx @dptr, a
+        inc dptr
+        mov a, #0
+        movx @dptr, a
+        inc dptr
+        movx @dptr, a
+        inc dptr
+        movx @dptr, a
+        inc dptr
+        movx @dptr, a
+        inc dptr
+        mov a, wakersn
+        movx @dptr, a
+        inc dptr
+        mov a, #0
+        movx @dptr, a
+        inc dptr
+        movx @dptr, a
+        inc dptr
+        movx @dptr, a
+        ljmp publish_standby_sec
+
+cec_init:
+        mov a, cecen
+        jnz cec_init_run
+        ret
+cec_init_run:
+        ; Enable HDMI AON clocks (bits 19,21,22) and pulse AON resets
+        ; (bits 20,23,24) in SC_CLKGATE_SRST_CTRL (0xf8000048) while
+        ; preserving IR and other AON bits.
+        address 0xf8000048
+        lcall read
+        lcall copy_word
+        mov a, read2
+        orl a, #0xf8
+        mov write2, a
+        mov a, read3
+        orl a, #0x01
+        mov write3, a
+        lcall write
+        mov busy, #32
+cec_rst_wait:
+        djnz busy, cec_rst_wait
+        mov a, write2
+        anl a, #0x6f
+        mov write2, a
+        mov a, write3
+        anl a, #0xfe
+        mov write3, a
+        lcall write
+        mov busy, #32
+cec_unrst_wait:
+        djnz busy, cec_unrst_wait
+        ; Configure hisiv100 HDMI AON CEC (0xf8ce4808/4824/4034/4030),
+        ; matching android.g_c51_code 0x2386 / 0x57b3:
+        ; clear SNOOP(8), NACK_HDR(9), PASSTHRU(18), SEND(19); set RX_CLEAR(30).
+        address 0xf8ce4808
+        lcall cec_read
+        mov a, cecen
+        jz cec_init_done
+        lcall copy_word
+        mov a, read1
+        anl a, #0xfc
+        mov write1, a
+        mov a, read2
+        anl a, #0xf3
+        mov write2, a
+        mov a, read3
+        orl a, #0x40
+        mov write3, a
+        lcall cec_write
+        mov a, cecen
+        jz cec_init_done
+        ; Capture Playback Device 1 logical address (LA 4 = BIT(4)).
+        address 0xf8ce4824
+        data 0x00000010
+        lcall cec_write
+        mov a, cecen
+        jz cec_init_done
+        ; Clear pending CEC AON interrupts (bits 13:4) and unmask RX (bit 12).
+        address 0xf8ce4034
+        data 0x00003ff0
+        lcall cec_write
+        mov a, cecen
+        jz cec_init_done
+        address 0xf8ce4030
+        data 0x00001000
+        lcall cec_write
+cec_init_done:
+        ret
+
+cec_poll:
+        mov a, cecen
+        jnz cec_poll_chk
+        ret
+cec_poll_ret0:
+        mov a, #0
+        ret
+cec_poll_chk:
+        address 0xf8ce4034
+        lcall cec_read
+        mov a, cecen
+        jz cec_poll_ret0
+        mov a, read1
+        anl a, #0x10
+        jz cec_poll_ret0
+        ; Clear CEC RX interrupt (bit 12, W1C).
+        address 0xf8ce4034
+        data 0x00001000
+        lcall cec_write
+        mov a, cecen
+        jz cec_poll_ret0
+        mov left, #3
+cec_rx_loop:
+        address 0xf8ce480c
+        lcall cec_read
+        mov a, cecen
+        jz cec_poll_none_jmp
+        mov a, read0
+        mov busy, a
+        mov a, left
+        xrl a, #3
+        jz cec_rx_first
+        mov a, busy
+        anl a, #0x30
+        jz cec_poll_none_jmp
+cec_rx_first:
+        mov a, busy
+        anl a, #0x80
+        jnz cec_pop_next
+        address 0xf8ce4838
+        lcall cec_read
+        mov a, cecen
+        jz cec_poll_none_jmp
+        mov a, read0
+        mov tmp, a
+        mov a, read1
+        mov tmp2, a
+        lcall cec_rx_pop
+        ; Match vendor standby wakeup opcodes (android.g_c51_code 0x1a7e..0x1b3d):
+        ;   0x04 = Image View On, 0x0d = Text View On,
+        ;   0x44 = User Control Pressed with 0x40 (Power) or 0x6d (Power On).
+        mov a, tmp
+        xrl a, #0x04
+        jz cec_wake_hit
+        mov a, tmp
+        xrl a, #0x0d
+        jz cec_wake_hit
+        mov a, tmp
+        xrl a, #0x44
+        jnz cec_next_slot
+        mov a, busy
+        anl a, #0x0f
+        jz cec_next_slot
+        mov a, tmp2
+        xrl a, #0x40
+        jz cec_wake_hit
+        mov a, tmp2
+        xrl a, #0x6d
+        jz cec_wake_hit
+        sjmp cec_next_slot
+cec_pop_next:
+        lcall cec_rx_pop
+cec_next_slot:
+        djnz left, cec_rx_loop_jmp
+cec_poll_none_jmp:
+        mov a, #0
+        ret
+cec_rx_loop_jmp:
+        ljmp cec_rx_loop
+cec_wake_hit:
+        mov a, #1
+        ret
+
+cec_rx_pop:
+        address 0xf8ce4808
+        lcall cec_read
+        mov a, cecen
+        jz cec_rx_pop_done
+        lcall copy_word
+        mov a, read3
+        orl a, #0x20
+        mov write3, a
+        lcall cec_write
+cec_rx_pop_done:
+        ret
+
+cec_disable:
+        mov a, cecen
+        jnz cec_dis_run
+        ret
+cec_dis_run:
+        ; Match android.g_c51_code 0x248c..0x25a2: clear/mask CEC AON IRQs,
+        ; clear capture ID, set RX_CLEAR|RX_POP|PASSTHRU|NACK_HDR, and park
+        ; HDMI AON clocks/resets in 0xf8000048.
+        address 0xf8ce4034
+        data 0x00003ff0
+        lcall cec_write
+        address 0xf8ce4030
+        data 0x00000000
+        lcall cec_write
+        address 0xf8ce4824
+        data 0x00000000
+        lcall cec_write
+        address 0xf8ce4808
+        data 0x60040200
+        lcall cec_write
+        address 0xf8000048
+        lcall read
+        lcall copy_word
+        mov a, read2
+        anl a, #0x97
+        orl a, #0x90
+        mov write2, a
+        mov a, read3
+        orl a, #0x01
+        mov write3, a
+        lcall write
+        mov cecen, #0
+cec_dis_done:
+        ret
+
+cec_read:
+        mov budget, #0
+        mov command, #1
+cec_reading:
+        mov a, status
+        anl a, #2
+        jnz cec_io_done
+        djnz budget, cec_reading
+        mov command, #0
+        mov cecen, #0
+        ret
+cec_write:
+        mov budget, #0
+        mov command, #3
+cec_writing:
+        mov a, status
+        anl a, #1
+        jz cec_io_done
+        djnz budget, cec_writing
+        mov command, #0
+        mov cecen, #0
+        ret
+cec_io_done:
+        mov command, #0
         ret
 
 timer0_start:
@@ -407,6 +856,8 @@ s3_wake:
         mov s3stage, #4
         lcall timer0_stop
         lcall ir_disable
+        lcall cec_disable
+        lcall publish_wake_info
         mov dptr, #0x7003
         mov a, #0x05
         movx @dptr, a

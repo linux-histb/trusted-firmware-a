@@ -33,6 +33,10 @@ BL31_SOURCES += drivers/arm/pl011/aarch64/pl011_console.S \
                 $(GK6323)/psci.c
 
 BL31_SOURCES += $(GK6323)/pmoc.c
+
+ifdef GK6323_PMOC_HAS_CEC
+$(eval $(call add_define_val,GK6323_PMOC_HAS_CEC,$(GK6323_PMOC_HAS_CEC)))
+endif
 PLAT_INCLUDES += -I$(BUILD_PLAT)
 
 # HISTB_PMOC_KEYS is a comma- or space-separated list of 1..8 full NEC
