@@ -19,6 +19,7 @@
 #define MCU_TRACE		(MCU_BASE + U(0x7044))
 #define MCU_WFI_MASK		(MCU_BASE + U(0x7048))
 #define MCU_WAKE_FLAGS		(MCU_BASE + U(0x704c))
+#define MCU_GPIO_WAKE		(MCU_BASE + U(0x7050))
 #define MCU_DIAG		(MCU_BASE + U(0x7fec))
 #define MCU_WAKE_KEY_LO		(MCU_BASE + U(0x7ff0))
 #define MCU_WAKE_KEY_HI		(MCU_BASE + U(0x7ff4))
@@ -26,6 +27,14 @@
 #define MCU_STANDBY_SEC		(MCU_BASE + U(0x7ffc))
 #define MCU_WFI_MASK_ALL	U(0xf0)
 #define MCU_WAKE_FLAG_CEC	BIT_32(0)
+#define MCU_WAKE_FLAG_ETH	BIT_32(1)
+#define MCU_WAKE_FLAG_USB	BIT_32(2)
+#define MCU_WAKE_FLAG_GPIO	BIT_32(3)
+#define MCU_WAKE_FLAG_KEYLED	BIT_32(4)
+#define MCU_WAKE_FLAGS_MASK	(MCU_WAKE_FLAG_CEC | MCU_WAKE_FLAG_ETH | \
+				 MCU_WAKE_FLAG_USB | MCU_WAKE_FLAG_GPIO | \
+				 MCU_WAKE_FLAG_KEYLED)
+#define MCU_WAKE_FLAGS_COREPWR	(MCU_WAKE_FLAG_ETH | MCU_WAKE_FLAG_USB)
 #define MCU_START		(MCU_BASE + U(0xf000))
 #define MCU_ARMED		U(0xa5)
 #define MCU_FLAG_S3		(U(1) << 8)
@@ -53,7 +62,8 @@ CASSERT(MCU_KEYS + 8U * 4U <= MCU_WAKE_SEC, pmoc_wake_sec_overlaps_keys);
 CASSERT(MCU_WAKE_SEC + 4U <= MCU_TRACE, pmoc_trace_overlaps_wake_sec);
 CASSERT(MCU_TRACE + 4U <= MCU_WFI_MASK, pmoc_wfi_mask_overlaps_trace);
 CASSERT(MCU_WFI_MASK + 4U <= MCU_WAKE_FLAGS, pmoc_wake_flags_overlaps_wfi_mask);
-CASSERT(MCU_WAKE_FLAGS + 4U <= MCU_DIAG, pmoc_diag_overlaps_wake_flags);
+CASSERT(MCU_WAKE_FLAGS + 4U <= MCU_GPIO_WAKE, pmoc_gpio_wake_overlaps_flags);
+CASSERT(MCU_GPIO_WAKE + 4U <= MCU_DIAG, pmoc_diag_overlaps_gpio_wake);
 CASSERT(MCU_DIAG + 4U <= MCU_WAKE_KEY_LO, pmoc_wake_key_lo_overlaps_diag);
 CASSERT(MCU_WAKE_KEY_LO + 4U <= MCU_WAKE_KEY_HI, pmoc_wake_key_hi_overlaps_lo);
 CASSERT(MCU_WAKE_KEY_HI + 4U <= MCU_WAKE_REASON, pmoc_wake_reason_overlaps_hi);
@@ -69,12 +79,20 @@ static void clear_wake_mailboxes(void)
 	mmio_write_32(MCU_STANDBY_SEC, 0U);
 }
 
-static void sanitize_wake_flags(void)
+static void sanitize_wake_flags(bool clear_corepwr)
 {
 	uint32_t wake_flags = mmio_read_32(MCU_WAKE_FLAGS);
+	bool reset = (wake_flags & ~MCU_WAKE_FLAGS_MASK) != 0U;
 
-	if ((wake_flags & ~MCU_WAKE_FLAG_CEC) != 0U) {
+	if (reset) {
 		wake_flags = (GK6323_PMOC_HAS_CEC != 0) ? MCU_WAKE_FLAG_CEC : 0U;
+		mmio_write_32(MCU_GPIO_WAKE, 0U);
+	}
+	if (clear_corepwr && ((wake_flags & MCU_WAKE_FLAGS_COREPWR) != 0U)) {
+		wake_flags &= ~MCU_WAKE_FLAGS_COREPWR;
+		reset = true;
+	}
+	if (reset) {
 		mmio_write_32(MCU_WAKE_FLAGS, wake_flags);
 	}
 }
@@ -144,7 +162,7 @@ bool gk6323_pmoc_prepare_s3(void)
 	wake_sec = mmio_read_32(MCU_WAKE_SEC);
 	mmio_write_32(MCU_TRACE, 0U);
 	mmio_write_32(MCU_WFI_MASK, MCU_WFI_MASK_ALL);
-	sanitize_wake_flags();
+	sanitize_wake_flags(false);
 	clear_wake_mailboxes();
 
 	flags = MCU_FLAG_S3 | ((wake_sec != 0U) ? MCU_FLAG_TIMER_ACTIVE : 0U);
@@ -165,7 +183,7 @@ bool gk6323_pmoc_prepare_off(void)
 	mmio_write_32(MCU_WAKE_SEC, 0U);
 	mmio_write_32(MCU_TRACE, 0U);
 	mmio_write_32(MCU_WFI_MASK, MCU_WFI_MASK_ALL);
-	sanitize_wake_flags();
+	sanitize_wake_flags(true);
 	clear_wake_mailboxes();
 	if (!load_pmoc_image(MCU_FLAG_DEEP_OFF)) {
 		ERROR("GK6323: deep-off MCU busy or SRAM verification failed\n");
@@ -196,7 +214,7 @@ void gk6323_pmoc_resume(void)
 	 * Linux can read them on resume; only sanitize power-on SRAM garbage
 	 * in MCU_WAKE_FLAGS.
 	 */
-	sanitize_wake_flags();
+	sanitize_wake_flags(true);
 	dsbsy();
 }
 

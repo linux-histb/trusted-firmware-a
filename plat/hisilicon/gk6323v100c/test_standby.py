@@ -130,6 +130,10 @@ def simulate_s3(
     cec_after_ticks=0,
     stale_mailboxes=False,
     return_ram=False,
+    gpio_wake=0,
+    sfr_bc_wake=0,
+    gpio5_mis=0,
+    keyled_key=None,
 ):
     """Execute the 8051 firmware in S3 mode up to core power-on or WDT fallback."""
     config = board_config(env)
@@ -141,6 +145,7 @@ def simulate_s3(
     xram[0x7002] = 1 if wake_sec else 0
     xram[0x7040:0x7044] = wake_sec.to_bytes(4, "little")
     xram[0x704C:0x7050] = wake_flags.to_bytes(4, "little")
+    xram[0x7050:0x7054] = gpio_wake.to_bytes(4, "little")
     if wfi_mask is not None:
         xram[0x7048] = wfi_mask
     if stale_mailboxes:
@@ -184,6 +189,13 @@ def simulate_s3(
             cec_fifo.extend(cec_pending)
             apb[0xF8CE4034] = apb.get(0xF8CE4034, 0) | 0x1000
             cec_injected = True
+        if sfr_bc_wake:
+            ram[0xBC] |= sfr_bc_wake
+        if gpio5_mis:
+            apb[0xF8004418] = gpio5_mis
+        if keyled_key is not None:
+            apb[0xF8003008] = 1
+            apb[0xF800300C] = keyled_key
 
     def byte():
         nonlocal pc
@@ -681,6 +693,121 @@ class StandbyTests(unittest.TestCase):
         self.assertNotEqual(xram[0x7000], 0xA5)
         self.assertEqual(apb[0xF8A2C008], 3)
 
+
+
+    def test_s3_eth_wol_keeps_core_on_and_pulses_on_wake(self):
+        """S3 ETH WoL keeps main core power ON during standby, then pulses OFF->ON on wake."""
+        apb, xram, writes, ram = simulate_s3(
+            {},
+            mode=1,
+            wake_flags=0x02,
+            sfr_bc_wake=0x10,
+            return_ram=True,
+        )
+        # Verify IRQ router armed with 0xb2=0xff, 0xb5=0x10 during standby and disarmed on wake
+        self.assertEqual(ram[0xB2], 0xFF)
+        self.assertEqual(ram[0xB5], 0x00)
+        # Core power writes MUST happen AFTER magic=0x66031013 (pulse OFF=0 then ON=1)
+        pwr_writes = [(i, a, v) for i, (a, v) in enumerate(writes) if a in (0xF8000080, 0xF8000008)]
+        self.assertEqual([(a, v) for _, a, v in pwr_writes], [
+            (0xF8000080, 0x66031013),
+            (0xF8000008, 0),
+            (0xF8000008, 1),
+        ])
+        self.assertEqual(int.from_bytes(xram[0x7FF8:0x7FFC], "little"), 4)
+
+    def test_s3_usb_wake_keeps_core_on_and_pulses_on_wake(self):
+        """S3 USB wake keeps main core power ON during standby, then pulses OFF->ON on wake."""
+        apb, xram, writes, ram = simulate_s3(
+            {},
+            mode=1,
+            wake_flags=0x04,
+            sfr_bc_wake=0x01,
+            return_ram=True,
+        )
+        self.assertEqual(ram[0xB2], 0xFF)
+        self.assertEqual(ram[0xB5], 0x00)
+        pwr_writes = [(a, v) for a, v in writes if a in (0xF8000080, 0xF8000008)]
+        self.assertEqual(pwr_writes, [
+            (0xF8000080, 0x66031013),
+            (0xF8000008, 0),
+            (0xF8000008, 1),
+        ])
+        self.assertEqual(int.from_bytes(xram[0x7FF8:0x7FFC], "little"), 5)
+
+    def test_s3_eth_wol_ir_override_pulses_core_off_on(self):
+        """IR wake while ETH WoL kept core ON still pulses core OFF->ON for clean S3 resume."""
+        apb, xram, writes = simulate_s3(
+            {},
+            frame=CM311_KEYS[0],
+            mode=1,
+            wake_flags=0x02,
+            sfr_bc_wake=0,
+        )
+        pwr_writes = [(a, v) for a, v in writes if a in (0xF8000080, 0xF8000008)]
+        self.assertEqual(pwr_writes, [
+            (0xF8000080, 0x66031013),
+            (0xF8000008, 0),
+            (0xF8000008, 1),
+        ])
+        self.assertEqual(int.from_bytes(xram[0x7FF8:0x7FFC], "little"), 1)
+        self.assertEqual(int.from_bytes(xram[0x7FF0:0x7FF4], "little"), CM311_KEYS[0])
+
+    def test_s3_gpio5_wake_programs_pl061_and_reports_pin(self):
+        """GPIO5 Always-On wake cuts core power normally, configures PL061, and reports matched pin."""
+        # Pin bit 2 (mask 0x04), active-high (pol 0x04), edge-triggered (lvl 0x00)
+        gpio_cfg = 0x00000404
+        apb, xram, writes = simulate_s3(
+            {},
+            mode=1,
+            wake_flags=0x08,
+            gpio_wake=gpio_cfg,
+            gpio5_mis=0x04,
+        )
+        # Core power OFF happened BEFORE magic=0x66031013, then ON=1
+        pwr_writes = [(a, v) for a, v in writes if a in (0xF8000080, 0xF8000008)]
+        self.assertEqual(pwr_writes, [
+            (0xF8000008, 0),
+            (0xF8000080, 0x66031013),
+            (0xF8000008, 1),
+        ])
+        # PL061 IE was enabled during standby and cleared on wake
+        self.assertEqual(apb[0xF8004410] & 0x04, 0)
+        self.assertEqual(apb[0xF800440C] & 0x04, 0x04)
+        self.assertEqual(int.from_bytes(xram[0x7FF8:0x7FFC], "little"), 6)
+        self.assertEqual(int.from_bytes(xram[0x7FF0:0x7FF4], "little"), 0x04)
+
+    def test_s3_keyled_wake_reports_key(self):
+        """KeyLED Always-On wake cuts core power, acks status, and reports latched key word."""
+        apb, xram, writes = simulate_s3(
+            {},
+            mode=1,
+            wake_flags=0x10,
+            keyled_key=0x00000020,
+        )
+        pwr_writes = [(a, v) for a, v in writes if a in (0xF8000080, 0xF8000008)]
+        self.assertEqual(pwr_writes, [
+            (0xF8000008, 0),
+            (0xF8000080, 0x66031013),
+            (0xF8000008, 1),
+        ])
+        self.assertEqual(int.from_bytes(xram[0x7FF8:0x7FFC], "little"), 7)
+        self.assertEqual(int.from_bytes(xram[0x7FF0:0x7FF4], "little"), 0x20)
+
+    def test_deep_off_ignores_eth_usb_keepcore(self):
+        """Mode 2 (deep power-off) always cuts core power even if ETH/USB bits are set."""
+        apb, xram, writes = simulate_s3(
+            {},
+            frame=CM311_KEYS[0],
+            mode=2,
+            wake_flags=0x06,
+        )
+        pwr_writes = [(a, v) for a, v in writes if a in (0xF8000080, 0xF8000008)]
+        self.assertEqual(pwr_writes, [
+            (0xF8000008, 0),
+            (0xF8000080, 0),
+            (0xF8000008, 1),
+        ])
 
 if __name__ == "__main__":
     unittest.main()

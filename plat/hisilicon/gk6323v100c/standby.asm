@@ -15,13 +15,17 @@
 ;   0x7040..0x7043 wake_sec (full 32-bit little-endian Timer0 countdown seconds)
 ;   0x7044..0x7047 trace (BL31 S3 trace marker)
 ;   0x7048..0x704b wfi_mask (bits 7:4 = CPU3..CPU0 WFI mask; default 0xf0)
-;   0x704c..0x704f wake_flags (bit 0 = enable HDMI AON CEC standby wake)
+;   0x704c..0x704f wake_flags (bit 0 = HDMI AON CEC, bit 1 = ETH WoL [S3],
+;                  bit 2 = USB [S3], bit 3 = GPIO5 AON, bit 4 = KeyLED AON)
+;   0x7050..0x7053 gpio_wake  (byte 0 = GPIO5 pin mask, byte 1 = active-high
+;                  mask, byte 2 = level-sense mask, byte 3 = reserved)
 ; XDATA 0x7fec..0x7fff (AP 0xf8407fec..0xf8407fff):
 ;   0x7fec..0x7fef diag (0x8051e001 = WFI timeout, matching stock g_c51_code
 ;                  0x4ad7..0x4aeb; 0x8051e002 = SC_POWER_STAT power-off timeout)
-;   0x7ff0..0x7ff3 wake_key_lo (matched 32-bit LE IR frame, or 0)
+;   0x7ff0..0x7ff3 wake_key_lo (matched IR frame, GPIO5 pin mask, or KeyLED code)
 ;   0x7ff4..0x7ff7 wake_key_hi (0)
-;   0x7ff8..0x7ffb wake_reason (0 = none, 1 = IR, 2 = Timer, 3 = HDMI_CEC)
+;   0x7ff8..0x7ffb wake_reason (0 = none, 1 = IR, 2 = Timer, 3 = HDMI_CEC,
+;                  4 = ETH_WoL, 5 = USB, 6 = GPIO5, 7 = KeyLED)
 ;   0x7ffc..0x7fff standby_sec (32-bit LE elapsed standby seconds)
 ;
 ; s3stage values:
@@ -44,6 +48,9 @@ read1   equ 0xa2
 read2   equ 0xa3
 read3   equ 0xa4
 sp      equ 0x81
+irqpol  equ 0xb2
+irqen2  equ 0xb5
+irqst2  equ 0xbc
 budget  equ 0x20
 busy    equ 0x21
 left    equ 0x22
@@ -76,6 +83,12 @@ wakek3  equ 0x3c
 tmp     equ 0x3d
 tmp2    equ 0x3e
 s3armed equ 0x3f
+coreoff equ 0x40
+ethusb  equ 0x41
+gpiomsk equ 0x42
+gpiopol equ 0x43
+gpiolvl equ 0x44
+keyen   equ 0x45
 
         mov matched, #0
         mov s3stage, #0
@@ -96,7 +109,13 @@ s3armed equ 0x3f
         mov wakek2, #0
         mov wakek3, #0
         mov s3armed, #0
-        mov sp, #0x3f
+        mov coreoff, #1
+        mov ethusb, #0
+        mov gpiomsk, #0
+        mov gpiopol, #0
+        mov gpiolvl, #0
+        mov keyen, #0
+        mov sp, #0x47
         lcall publish_wake_info
         mov dptr, #0x7001
         movx a, @dptr
@@ -105,7 +124,7 @@ s3armed equ 0x3f
 
 restart:
         ; Discard interrupted transfers and any pending call frames.
-        mov sp, #0x3f
+        mov sp, #0x47
         mov command, #0
         mov a, s3stage
         jz cold_dispatch
@@ -251,14 +270,33 @@ ready:
 ready_has_timer:
         mov timact, #1
 ready_check_cec:
-        ; Gate HDMI AON CEC polling on MCU_WAKE_FLAGS (0x704c) bit 0.
+        ; Decode MCU_WAKE_FLAGS (0x704c): CEC[0], ETH[1], USB[2], GPIO5[3], KeyLED[4].
         mov dptr, #0x704c
         movx a, @dptr
+        mov tmp, a
         anl a, #1
         mov cecen, a
+        mov a, tmp
+        anl a, #0x10
+        mov keyen, a
+        mov gpiomsk, #0
+        mov a, tmp
+        anl a, #0x08
+        jz ready_no_gpio
+        mov dptr, #0x7050
+        movx a, @dptr
+        mov gpiomsk, a
+        inc dptr
+        movx a, @dptr
+        mov gpiopol, a
+        inc dptr
+        movx a, @dptr
+        mov gpiolvl, a
+ready_no_gpio:
         lcall timer0_start
 ready_rearm:
         lcall cec_init
+        lcall gpio_wake_init
         mov dptr, #0x7003
         mov a, #0x04
         movx @dptr, a
@@ -268,25 +306,57 @@ ready_arm:
         movx @dptr, a
 poll:
         lcall events
-        jnz have_event
+        jz poll_no_ir
+        ljmp have_event
+poll_no_ir:
         mov a, s3stage
         jz poll
         lcall cec_poll
-        jnz poll_cec_wake
+        jz poll_no_cec
+        ljmp poll_cec_wake
+poll_no_cec:
+        mov a, ethusb
+        jz poll_check_gpio
+        anl a, #0x02
+        jz poll_check_usb
+        mov a, irqst2
+        anl a, #0x10
+        jz poll_check_usb
+        ljmp poll_eth_wake
+poll_check_usb:
+        mov a, ethusb
+        anl a, #0x04
+        jz poll_check_gpio
+        mov a, irqst2
+        anl a, #0x01
+        jz poll_check_gpio
+        ljmp poll_usb_wake
+poll_check_gpio:
+        lcall gpio_wake_poll
+        jz poll_no_gpio
+        ljmp poll_gpio_wake
+poll_no_gpio:
+        lcall keyled_wake_poll
+        jz poll_no_keyled
+        ljmp poll_keyled_wake
+poll_no_keyled:
         address 0xf8002010
         lcall read
         mov a, read0
         anl a, #1
-        jz poll
+        jz poll_again
         address 0xf800200c
         data 1
         lcall write
         lcall inc_elap
         lcall publish_standby_sec
         mov a, timact
-        jz poll
+        jz poll_again
         lcall dec_sec
-        jz poll
+        jnz poll_timer_wake
+poll_again:
+        ljmp poll
+poll_timer_wake:
         mov wakek0, #0
         mov wakek1, #0
         mov wakek2, #0
@@ -300,6 +370,42 @@ poll_cec_wake:
         mov wakek2, #0
         mov wakek3, #0
         mov wakersn, #3
+        mov matched, #1
+        ljmp s3_wake
+poll_eth_wake:
+        mov wakek0, #0
+        mov wakek1, #0
+        mov wakek2, #0
+        mov wakek3, #0
+        mov wakersn, #4
+        mov matched, #1
+        ljmp s3_wake
+poll_usb_wake:
+        mov wakek0, #0
+        mov wakek1, #0
+        mov wakek2, #0
+        mov wakek3, #0
+        mov wakersn, #5
+        mov matched, #1
+        ljmp s3_wake
+poll_gpio_wake:
+        mov wakek0, a
+        mov wakek1, #0
+        mov wakek2, #0
+        mov wakek3, #0
+        mov wakersn, #6
+        mov matched, #1
+        ljmp s3_wake
+poll_keyled_wake:
+        mov a, read0
+        mov wakek0, a
+        mov a, read1
+        mov wakek1, a
+        mov a, read2
+        mov wakek2, a
+        mov a, read3
+        mov wakek3, a
+        mov wakersn, #7
         mov matched, #1
         ljmp s3_wake
 have_event:
@@ -713,6 +819,136 @@ cec_io_done:
         mov command, #0
         ret
 
+gpio_wake_init:
+        mov a, gpiomsk
+        jnz gpio_init_run
+        ret
+gpio_init_run:
+        ; Match android.g_c51_code 0x37d8..0x3968: PL061 GPIO5 input, IS, IBE=0, IEV, IC, IE.
+        mov a, gpiomsk
+        xrl a, #0xff
+        mov tmp2, a
+        address 0xf8004400
+        lcall read
+        lcall copy_word
+        mov a, read0
+        anl a, tmp2
+        mov write0, a
+        lcall write
+        ; IS (0x404): (read0 & ~gpiomsk) | (gpiolvl & gpiomsk)
+        address 0xf8004404
+        lcall read
+        lcall copy_word
+        mov a, read0
+        anl a, tmp2
+        xrl a, #0xff
+        mov tmp, a
+        mov a, gpiolvl
+        anl a, gpiomsk
+        xrl a, #0xff
+        anl a, tmp
+        xrl a, #0xff
+        mov write0, a
+        lcall write
+        ; IBE (0x408): single-edge/level (clear gpiomsk bits)
+        address 0xf8004408
+        lcall read
+        lcall copy_word
+        mov a, read0
+        anl a, tmp2
+        mov write0, a
+        lcall write
+        ; IEV (0x40c): (read0 & ~gpiomsk) | (gpiopol & gpiomsk)
+        address 0xf800440c
+        lcall read
+        lcall copy_word
+        mov a, read0
+        anl a, tmp2
+        xrl a, #0xff
+        mov tmp, a
+        mov a, gpiopol
+        anl a, gpiomsk
+        xrl a, #0xff
+        anl a, tmp
+        xrl a, #0xff
+        mov write0, a
+        lcall write
+        ; IC (0x41c): clear pending latched interrupts on gpiomsk pins
+        address 0xf800441c
+        data 0
+        mov a, gpiomsk
+        mov write0, a
+        lcall write
+        ; IE (0x410): unmask gpiomsk pins (read0 | gpiomsk)
+        address 0xf8004410
+        lcall read
+        lcall copy_word
+        mov a, read0
+        xrl a, #0xff
+        anl a, tmp2
+        xrl a, #0xff
+        mov write0, a
+        lcall write
+        ret
+
+gpio_wake_poll:
+        mov a, gpiomsk
+        jnz gpio_poll_run
+        ret
+gpio_poll_run:
+        address 0xf8004418
+        lcall read
+        mov a, read0
+        anl a, gpiomsk
+        ret
+
+gpio_wake_disable:
+        mov a, gpiomsk
+        jnz gpio_dis_run
+        ret
+gpio_dis_run:
+        mov a, gpiomsk
+        xrl a, #0xff
+        mov tmp2, a
+        address 0xf8004410
+        lcall read
+        lcall copy_word
+        mov a, read0
+        anl a, tmp2
+        mov write0, a
+        lcall write
+        address 0xf800441c
+        data 0
+        mov a, gpiomsk
+        mov write0, a
+        lcall write
+        mov gpiomsk, #0
+        ret
+
+keyled_wake_poll:
+        mov a, keyen
+        jnz keyled_poll_run
+        ret
+keyled_poll_run:
+        address 0xf8003008
+        lcall read
+        mov a, read0
+        anl a, #0x03
+        jz keyled_poll_none
+        mov tmp, a
+        address 0xf800300c
+        lcall read
+        address 0xf8003008
+        data 0
+        mov a, tmp
+        mov write0, a
+        lcall write
+        mov a, #1
+        ret
+keyled_poll_none:
+        mov a, #0
+        ret
+
 timer0_start:
         ; Always-on SP804 Timer0 at 24 MHz: 1.0 s periodic ticks.
         ; Double-write LOAD in 32-bit mode before enabling (GK6323 SP804 quirk).
@@ -812,7 +1048,7 @@ s3_wfi_retry:
         ljmp s3_wfi_timeout
 
 s3_pwrdown_aon:
-        ; Always-on domain only from here: switch SC_CTRL and power off core.
+        ; Always-on domain only from here: switch SC_CTRL.
         address 0xf8000000
         lcall read
         lcall copy_word
@@ -824,6 +1060,38 @@ s3_pwrdown_aon:
         mov dptr, #0x7003
         mov a, #0x02
         movx @dptr, a
+        ; Match android.g_c51_code 0x6085: ETH WoL and USB wake live in the
+        ; main core domain, so in S3 (mode == 1) keep core power ON and arm
+        ; the 8051 wakeup IRQ router (SFR 0xb2/0xb5, status 0xbc).
+        mov ethusb, #0
+        mov coreoff, #1
+        mov dptr, #0x7001
+        movx a, @dptr
+        xrl a, #1
+        jnz s3_do_core_off
+        mov dptr, #0x704c
+        movx a, @dptr
+        anl a, #0x06
+        jz s3_do_core_off
+        mov ethusb, a
+        mov coreoff, #0
+        mov irqpol, #0xff
+        mov tmp, #0
+        anl a, #0x02
+        jz s3_arm_usb_sfr
+        mov tmp, #0x10
+s3_arm_usb_sfr:
+        mov a, ethusb
+        anl a, #0x04
+        jz s3_write_irqen2
+        mov a, tmp
+        orl a, #0x01
+        mov tmp, a
+s3_write_irqen2:
+        mov a, tmp
+        mov irqen2, a
+        ljmp s3_off_done
+s3_do_core_off:
         address 0xf8000038
         data 0x00124f80
         lcall write
@@ -854,9 +1122,12 @@ s3_off_done:
 
 s3_wake:
         mov s3stage, #4
+        mov irqen2, #0
+        mov ethusb, #0
         lcall timer0_stop
         lcall ir_disable
         lcall cec_disable
+        lcall gpio_wake_disable
         lcall publish_wake_info
         mov dptr, #0x7003
         mov a, #0x05
@@ -889,6 +1160,36 @@ s3_wake_write_magic:
         mov dptr, #0x7003
         mov a, #0x06
         movx @dptr, a
+        ; Match android.g_c51_code 0x5fd2: if core domain stayed ON for ETH/USB
+        ; wake, pulse it OFF first so BootROM executes a clean S3 LPDS resume.
+        mov a, coreoff
+        jnz s3_wake_power_on
+        address 0xf8000038
+        data 0x00124f80
+        lcall write
+        address 0xf8000008
+        data 0
+        lcall write
+        mov wfilo, #0
+        mov wfihi, #0
+s3_wake_wait_off:
+        address 0xf8000040
+        lcall read
+        mov a, read0
+        anl a, #0xf0
+        xrl a, #0x60
+        jz s3_wake_settle
+        djnz wfilo, s3_wake_wait_off
+        djnz wfihi, s3_wake_wait_off
+s3_wake_settle:
+        mov outer, #64
+s3_wake_settle_o:
+        mov inner, #0
+s3_wake_settle_i:
+        djnz inner, s3_wake_settle_i
+        djnz outer, s3_wake_settle_o
+        mov coreoff, #1
+s3_wake_power_on:
         ; Power main SoC core domain ON. BL31 warm resume or cold boot halts 8051.
         address 0xf8000008
         data 1
